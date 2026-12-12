@@ -138,6 +138,11 @@ class Connection:
             await self._ws.close(code=aiohttp.WSCloseCode.UNSUPPORTED_DATA)
         except BoneIOError as err:
             self._end(err)
+        except Exception:
+            # Whatever breaks the reader still ends the connection, so no caller waits forever.
+            _LOGGER.exception("Closing the connection: a message from the controller could not be handled")
+            self._end(ProtocolError("a message from the controller could not be handled"))
+            await self._ws.close(code=aiohttp.WSCloseCode.INTERNAL_ERROR)
 
     def _route(self, message: dict[str, Any]) -> None:
         kind = message.get("type")

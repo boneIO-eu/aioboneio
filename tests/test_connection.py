@@ -218,3 +218,19 @@ async def test_closing_twice_leaves_nothing_running(controller: FakeController, 
     assert len(asyncio.all_tasks()) == tasks
     with pytest.raises(NotConnected):
         await receive(connection)
+
+
+async def test_a_message_that_breaks_the_reader_ends_the_connection(
+    controller: FakeController, connection: Connection, caplog: pytest.LogCaptureFixture
+) -> None:
+    # json.loads raises RecursionError here, which is not a ValueError.
+    frame = "[" * 100_000 + "]" * 100_000
+    for ws in controller.sockets:
+        await ws.send_str(frame)
+
+    with pytest.raises(ProtocolError):
+        await receive(connection)
+    assert connection.closed
+    async with asyncio.timeout(5):
+        await controller.idle.wait()
+    assert "[[[" not in caplog.text
