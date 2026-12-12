@@ -19,6 +19,8 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
+from aioboneio import Connection
+
 if TYPE_CHECKING:
     from fake import FakeController
 
@@ -213,3 +215,17 @@ async def controller() -> AsyncIterator["FakeController"]:
 async def session() -> AsyncIterator[aiohttp.ClientSession]:
     async with aiohttp.ClientSession() as session:
         yield session
+
+
+def url(controller: "FakeController", scheme: str = "ws") -> str:
+    return f"{scheme}://127.0.0.1:{controller.port}/api/native/ws"
+
+
+@pytest.fixture
+async def connection(controller: "FakeController", session: aiohttp.ClientSession) -> AsyncIterator[Connection]:
+    """A connection to ``controller`` opened with its key, closed after the test."""
+    from fake import KEY
+
+    connection = await Connection.open(session, url(controller), KEY, None)
+    yield connection
+    await connection.close()

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import logging
 import ssl
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
 import aiohttp
@@ -15,6 +16,7 @@ from .errors import (
     BoneIOError,
     CannotConnect,
     CertificateError,
+    CommandError,
     Forbidden,
     InvalidAuth,
     NotConnected,
@@ -22,7 +24,7 @@ from .errors import (
     RateLimited,
     UnsupportedVersion,
 )
-from .models import Hello, Snapshot
+from .models import Hello, Key, Snapshot
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -33,10 +35,10 @@ HEARTBEAT_SECONDS = 20.0
 class Connection:
     """An open connection whose reader task routes every server message until the socket ends.
 
-    A ``snapshot`` goes to the waiting ``subscribe``; every other message but a
-    ``result`` goes, unchanged and in order, to ``receive()``. Once the socket ends,
-    ``receive()``, ``subscribe()`` and the waiting ``subscribe`` raise the error that
-    ended it.
+    A ``snapshot`` goes to the waiting ``subscribe``, a ``result`` to the request
+    waiting for its ``id``; every other message goes, unchanged and in order, to
+    ``receive()``. Once the socket ends, ``receive()``, every request and everything
+    still waiting raise the error that ended it.
     """
 
     def __init__(self, ws: aiohttp.ClientWebSocketResponse[Literal[True]], hello: Hello) -> None:
@@ -45,6 +47,8 @@ class Connection:
         self._messages: asyncio.Queue[dict[str, Any] | BoneIOError] = asyncio.Queue()
         self._snapshot: asyncio.Future[dict[str, Any]] | None = None
         self._error: BoneIOError | None = None
+        self._waiting: dict[int, asyncio.Future[dict[str, Any]]] = {}
+        self._ids = itertools.count(1)
         self._reader = asyncio.create_task(self._read())
 
     @property
@@ -106,6 +110,45 @@ class Connection:
             self._snapshot = None
         return Snapshot.from_dict(data)
 
+    async def request(self, message: Mapping[str, Any], *, timeout: float = 10.0) -> dict[str, Any]:
+        """Send ``message`` with a new ``id`` and return the ``result`` with that ``id``.
+
+        ``ok: false`` raises ``CommandError``; no answer within ``timeout`` raises ``CannotConnect``.
+        """
+        request_id = next(self._ids)
+        answer = asyncio.get_running_loop().create_future()
+        self._waiting[request_id] = answer
+        try:
+            await self._send({**message, "id": request_id})
+            async with asyncio.timeout(timeout):
+                result: dict[str, Any] = await answer
+        except TimeoutError as err:
+            raise CannotConnect("no answer came in time") from err
+        finally:
+            del self._waiting[request_id]
+        if result.get("ok") is not True:
+            raise CommandError(str(result.get("error")))
+        return result
+
+    async def command(self, entity_id: str, command: str, args: Mapping[str, Any] | None = None) -> None:
+        """Tell an entity to do one of its ``commands``; the effect comes later as a ``state``."""
+        message: dict[str, Any] = {"type": "command", "entity": entity_id, "command": command}
+        if args is not None:
+            message["args"] = dict(args)
+        await self.request(message)
+
+    async def set_area(self, device_id: str, area_name: str | None) -> None:
+        """Put a device in the area named ``area_name``, or in none for ``None``."""
+        await self.request({"type": "set_area", "device": device_id, "area_name": area_name})
+
+    async def rename_area(self, area_name: str, new_name: str) -> None:
+        """Give the area named ``area_name`` the name ``new_name``; it keeps its id and its devices."""
+        await self.request({"type": "rename_area", "area_name": area_name, "new_name": new_name})
+
+    async def rotate_key(self) -> Key:
+        """Renew the key this connection was opened with; the old one works until the new one is first used."""
+        return Key.from_dict(await self.request({"type": "rotate_key"}))
+
     async def receive(self) -> dict[str, Any]:
         """The next server message other than a ``result`` and a ``snapshot``, as it came."""
         message = await self._messages.get()
@@ -127,7 +170,7 @@ class Connection:
         try:
             await self._ws.send_json(message)
         except ConnectionError as err:
-            raise NotConnected() from err
+            raise (self._error or NotConnected()) from err
 
     async def _read(self) -> None:
         try:
@@ -147,7 +190,13 @@ class Connection:
     def _route(self, message: dict[str, Any]) -> None:
         kind = message.get("type")
         if kind == "result":
-            _LOGGER.debug("Passing over a result no request waits for: %s", message.get("id"))
+            request_id = message.get("id")
+            # Only an int can be one of ours; a bool would pass for 1, and a list cannot be looked up.
+            answer = self._waiting.get(request_id) if type(request_id) is int else None
+            if answer is not None and not answer.done():
+                answer.set_result(message)
+            else:
+                _LOGGER.debug("Passing over a result no request waits for: %r", request_id)
         elif kind == "snapshot":
             if self._snapshot is not None and not self._snapshot.done():
                 self._snapshot.set_result(message)
@@ -163,6 +212,9 @@ class Connection:
         self._error = error
         if self._snapshot is not None and not self._snapshot.done():
             self._snapshot.set_exception(error)
+        for answer in self._waiting.values():
+            if not answer.done():
+                answer.set_exception(error)
         self._messages.put_nowait(error)
 
 

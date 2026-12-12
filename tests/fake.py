@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from aiohttp import WSMsgType, web
-from conftest import load_examples
+from conftest import load_examples, load_labelled
 
 KEY = "boneio_pat_test_key"
 
@@ -20,8 +20,10 @@ class FakeController:
     handshake with ``(status, code, headers)`` instead of the upgrade, ``hello`` and
     ``snapshot`` are the messages sent, ``before_snapshot`` goes out after a
     ``subscribe`` and before its ``snapshot``, ``errors`` maps a command to the error
-    code of its ``result``, ``silent`` leaves requests unanswered and ``deaf`` leaves
-    pings unanswered. ``received`` holds every client message, and ``connections``,
+    code of its ``result``, ``silent`` leaves requests unanswered, ``hold`` keeps back
+    that many answers and then sends them last first, and ``deaf`` leaves pings
+    unanswered. A ``rotate_key`` is answered with the document's ``rotate_key-result``.
+    ``received`` holds every client message and ``heard`` is set at each one; ``connections``,
     ``authorizations`` and ``query_strings`` hold the key, the ``Authorization``
     header and the query string of every accepted connection, in order.
     """
@@ -36,6 +38,8 @@ class FakeController:
         self.received: list[dict[str, Any]] = []
         self.errors: dict[str, str] = {}
         self.silent = False
+        self.hold = 0
+        self.heard = asyncio.Event()
         self.deaf = False
         self.connections: list[str] = []
         self.authorizations: list[str] = []
@@ -46,6 +50,8 @@ class FakeController:
         self.idle = asyncio.Event()
         self.idle.set()
         self._runner: web.AppRunner | None = None
+        self._rotated = load_labelled()["rotate_key-result"]
+        self._held: list[dict[str, Any]] = []
 
     async def start(self, port: int = 0, tls: ssl.SSLContext | None = None) -> None:
         app = web.Application()
@@ -116,6 +122,7 @@ class FakeController:
 
     async def _answer(self, ws: web.WebSocketResponse, message: dict[str, Any]) -> None:
         self.received.append(message)
+        self.heard.set()
         if message.get("type") == "subscribe":
             if message.get("version") != 1:
                 await ws.close(code=4010)
@@ -125,10 +132,17 @@ class FakeController:
             await ws.send_json(self.snapshot)
         elif "id" in message and not self.silent:
             error = self.errors.get(message.get("command", ""))
-            answer = {"type": "result", "id": message["id"], "ok": error is None}
+            if error is None and message.get("type") == "rotate_key":
+                answer = {**self._rotated, "id": message["id"]}
+            else:
+                answer = {"type": "result", "id": message["id"], "ok": error is None}
             if error is not None:
                 answer["error"] = error
-            await ws.send_json(answer)
+            self._held.append(answer)
+            if len(self._held) >= self.hold:
+                for held in reversed(self._held):
+                    await ws.send_json(held)
+                self._held.clear()
 
 
 def _refusal(status: int, code: str, headers: dict[str, str]) -> web.Response:

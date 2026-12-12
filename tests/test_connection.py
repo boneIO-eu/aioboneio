@@ -1,10 +1,9 @@
 import asyncio
-from collections.abc import AsyncIterator
 from typing import Any
 
 import aiohttp
 import pytest
-from conftest import Authority, MakeLeaf, ServerContext
+from conftest import Authority, MakeLeaf, ServerContext, url
 from fake import KEY, FakeController
 
 from aioboneio import (
@@ -20,17 +19,6 @@ from aioboneio import (
     pinned_context,
 )
 from aioboneio import connection as connection_module
-
-
-def url(controller: FakeController, scheme: str = "ws") -> str:
-    return f"{scheme}://127.0.0.1:{controller.port}/api/native/ws"
-
-
-@pytest.fixture
-async def connection(controller: FakeController, session: aiohttp.ClientSession) -> AsyncIterator[Connection]:
-    connection = await Connection.open(session, url(controller), KEY, None)
-    yield connection
-    await connection.close()
 
 
 async def receive(connection: Connection) -> dict[str, Any]:
