@@ -8,12 +8,12 @@ import pytest
 from conftest import Authority, Heard, MakeLeaf, ServerContext, client_side_tasks, make_client
 from fake import KEY, FakeController
 
+import aioboneio
 from aioboneio import (
     AreasChanged,
     CannotConnect,
     Client,
     Connected,
-    Connection,
     ControllerReady,
     DeviceUpdated,
     Disconnected,
@@ -25,11 +25,12 @@ from aioboneio import (
     Key,
     Message,
     NotConnected,
-    Snapshot,
     SnapshotLoaded,
     StateChanged,
     pinned_context,
 )
+from aioboneio.connection import Connection
+from aioboneio.models import Snapshot
 
 COVER = "boneio_blk_test01_coverc2"
 LAMP = "boneio_blk_test01_can_outputcan_s1_led1"
@@ -378,7 +379,7 @@ async def test_a_listener_added_by_a_listener_hears_from_the_next_message(
 
 
 async def test_the_filter_goes_into_subscribe(controller: FakeController, session: aiohttp.ClientSession) -> None:
-    client = make_client(controller, session, entities=["a"])
+    client = make_client(controller, session, entity_ids=["a"])
 
     await client.start()
     await client.stop()
@@ -517,3 +518,9 @@ async def test_views_kept_by_a_caller_stay_current(
     assert list(entities) == [COVER]
     assert len(devices) == 4
     assert (areas, devices, entities) == (client.areas, client.devices, client.entities)
+
+
+def test_the_package_offers_the_client_not_its_parts() -> None:
+    assert {"Client", "PROTOCOL_VERSION"} <= set(aioboneio.__all__)
+    assert {"Connection", "Snapshot"} & set(aioboneio.__all__) == set()
+    assert not hasattr(aioboneio, "Connection") and not hasattr(aioboneio, "Snapshot")

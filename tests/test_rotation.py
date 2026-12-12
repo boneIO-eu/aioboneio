@@ -9,7 +9,8 @@ from conftest import Heard, client_side_tasks, url
 from fake import KEY, FakeController
 
 import aioboneio.client
-from aioboneio import Client, Connected, Connection, Disconnected, InvalidAuth, Key, SnapshotLoaded
+from aioboneio import Client, Connected, Disconnected, InvalidAuth, Key, SnapshotLoaded
+from aioboneio.connection import Connection
 
 COVER = "boneio_blk_test01_coverc2"
 OTHER_KEY = "boneio_pat_other_key"

@@ -7,6 +7,7 @@ import logging
 import socket
 import ssl
 from collections.abc import AsyncIterator, Callable
+from dataclasses import replace
 from typing import Any
 
 import aiohttp
@@ -21,7 +22,6 @@ from aioboneio import (
     CannotConnect,
     CertificateError,
     Client,
-    Connection,
     Forbidden,
     InvalidAuth,
     Key,
@@ -35,6 +35,7 @@ from aioboneio import (
     exchange_key,
     fetch_pairing,
 )
+from aioboneio.connection import Connection
 
 HOST = "127.0.0.1"
 PAIRING_PATH = "/api/native/pairing"
@@ -53,7 +54,7 @@ async def controller(
 async def make_key(session: aiohttp.ClientSession, controller: FakeController, password: str = PASSWORD) -> Key:
     async with asyncio.timeout(5):
         offer = await fetch_pairing(session, HOST, controller.port)
-        return await create_key(session, HOST, controller.port, offer, "admin", password, name="Home Assistant")
+        return await create_key(session, offer, "admin", password, name="Home Assistant")
 
 
 async def test_a_pinned_offer_carries_the_authority_and_its_code(
@@ -63,6 +64,7 @@ async def test_a_pinned_offer_carries_the_authority_and_its_code(
         offer = await fetch_pairing(session, HOST, controller.port)
 
     assert offer.trust == "pinned"
+    assert (offer.host, offer.port) == (HOST, controller.port)
     assert offer.ca == ca.der
     assert offer.code == comparison_code(ca.der)
 
@@ -72,7 +74,7 @@ async def test_pairing_with_a_password_makes_an_integration_key(
 ) -> None:
     async with asyncio.timeout(5):
         offer = await fetch_pairing(session, HOST, controller.port)
-        key = await create_key(session, HOST, controller.port, offer, "admin", PASSWORD, name="Home Assistant")
+        key = await create_key(session, offer, "admin", PASSWORD, name="Home Assistant")
 
     assert controller.key_requests == [{"name": "Home Assistant", "scope": "integration", "days": 365}]
     assert key.secret in controller.keys
@@ -252,9 +254,9 @@ async def test_an_address_that_is_no_address_is_refused_before_anything_is_sent(
     with pytest.raises(ValueError):
         await fetch_pairing(session, f"{HOST}/x", controller.port)
     with pytest.raises(ValueError):
-        await create_key(session, f"{HOST}/x", controller.port, offer, "admin", PASSWORD, name="Home Assistant")
+        await create_key(session, replace(offer, host=f"{HOST}/x"), "admin", PASSWORD, name="Home Assistant")
     with pytest.raises(ValueError):
-        await exchange_key(session, f"{HOST}/x", controller.port, offer, KEY)
+        await exchange_key(session, replace(offer, host=f"{HOST}/x"), KEY)
 
     assert controller.logins == 0
     assert controller.connections == []
@@ -350,7 +352,7 @@ async def test_hostname_trust_uses_the_given_context(
 async def test_a_pasted_key_is_exchanged(controller: FakeController, session: aiohttp.ClientSession) -> None:
     async with asyncio.timeout(5):
         offer = await fetch_pairing(session, HOST, controller.port)
-        hello, key = await exchange_key(session, HOST, controller.port, offer, KEY)
+        hello, key = await exchange_key(session, offer, KEY)
 
     assert hello.serial == controller.hello["serial"]
     assert key.secret != KEY
@@ -387,7 +389,7 @@ async def test_no_password_goes_once_the_authority_changed(
 
     with pytest.raises(CertificateError):
         async with asyncio.timeout(5):
-            await create_key(session, HOST, controller.port, offer, "admin", PASSWORD, name="Home Assistant")
+            await create_key(session, offer, "admin", PASSWORD, name="Home Assistant")
 
     assert controller.logins == 0
     assert controller.key_requests == []
@@ -405,7 +407,7 @@ async def test_no_pasted_key_goes_once_the_authority_changed(
 
     with pytest.raises(CertificateError):
         async with asyncio.timeout(5):
-            await exchange_key(session, HOST, controller.port, offer, KEY)
+            await exchange_key(session, offer, KEY)
 
     assert controller.connections == []
 
@@ -436,7 +438,7 @@ async def test_secrets_stay_out_of_logs_and_errors(
         with pytest.raises(InvalidAuth) as unknown:
             async with asyncio.timeout(5):
                 offer = await fetch_pairing(session, HOST, controller.port)
-                await exchange_key(session, HOST, controller.port, offer, "boneio_pat_unknown")
+                await exchange_key(session, offer, "boneio_pat_unknown")
         errors.append(unknown.value)
 
     assert controller.tokens

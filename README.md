@@ -40,7 +40,7 @@ async def pair(session: aiohttp.ClientSession, host: str) -> tuple[PairingOffer,
     if offer.code is not None and input(f"Is the panel's code {offer.code}? ") != "yes":
         return None  # someone may be in the middle: send nothing
     username, password = input("User name: "), getpass.getpass()
-    key = await create_key(session, host, 8443, offer, username, password, name="My application")
+    key = await create_key(session, offer, username, password, name="My application")
     return offer, key
 ```
 
@@ -52,7 +52,7 @@ system's authorities, and there is no code.
 
 Keep `offer.ca` (the authority's DER, `None` with `hostname` trust) and the key. `key.secret` is given this once;
 the controller keeps no copy it could show again. To use a key someone pasted instead of a password,
-`exchange_key(session, host, 8443, offer, pasted)` checks it by connecting with `offer.tls` and returns the controller's
+`exchange_key(session, offer, pasted)` checks it by connecting with `offer.tls` and returns the controller's
 `Hello` and a renewed key to keep in its place.
 
 ## Connecting

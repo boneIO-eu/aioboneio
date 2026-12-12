@@ -6,7 +6,8 @@ from typing import Any
 import pytest
 from conftest import DOC
 
-from aioboneio import STATE_SHAPES, Entity, Hello, Key, ProtocolError, Snapshot
+from aioboneio import STATE_SHAPES, Entity, Hello, Key, ProtocolError
+from aioboneio.models import Snapshot
 
 
 def test_the_document_holds_every_message_this_client_reads(

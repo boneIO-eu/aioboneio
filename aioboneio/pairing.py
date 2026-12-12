@@ -40,16 +40,20 @@ MAX_ANSWER_BYTES = 64 * 1024
 
 @dataclass(frozen=True, slots=True)
 class PairingOffer:
-    """How to trust a controller, checked: ``tls`` is the context the second pairing request was verified with.
+    """How to trust the controller at ``host`` and ``port``, checked there.
 
-    ``ca`` is the DER of the controller's authority and ``code`` the code to show
-    the person; both are ``None`` with ``hostname`` trust.
+    ``tls`` is the context the second pairing request was verified with. ``ca`` is
+    the DER of the controller's authority and ``code`` the code to show the person;
+    both are ``None`` with ``hostname`` trust. ``create_key`` and ``exchange_key``
+    send only to ``host`` and ``port``, the address the offer was checked at.
     """
 
     trust: Literal["pinned", "hostname"]
     ca: bytes | None
     code: str | None
     tls: ssl.SSLContext
+    host: str
+    port: int
 
 
 async def fetch_pairing(
@@ -86,20 +90,13 @@ async def fetch_pairing(
         tls = system_context if system_context is not None else await asyncio.to_thread(ssl.create_default_context)
     if await _pairing_answer(session, url, tls) != told:
         raise PairingError("the controller answered differently once checked")
-    return PairingOffer(told["trust"], der, code, tls)
+    return PairingOffer(told["trust"], der, code, tls, host, port)
 
 
 async def create_key(
-    session: aiohttp.ClientSession,
-    host: str,
-    port: int,
-    offer: PairingOffer,
-    username: str,
-    password: str,
-    *,
-    name: str,
+    session: aiohttp.ClientSession, offer: PairingOffer, username: str, password: str, *, name: str
 ) -> Key:
-    """Sign in as an administrator and make an ``integration`` key named ``name``, over ``offer.tls`` only.
+    """Sign in as an administrator and make an ``integration`` key named ``name``, at the offer's address only.
 
     Raises:
         InvalidAuth: The user name or password was refused.
@@ -108,9 +105,10 @@ async def create_key(
         CertificateError: The controller's certificate no longer checks.
         ProtocolError: An answer of the wrong shape.
         BoneIOError: Any other refusal; CannotConnect when it could not be asked.
-        ValueError: ``host`` and ``port`` are not an address; nothing was sent.
+        ValueError: The offer's ``host`` and ``port`` are not an address; nothing was sent.
     """
-    login_url, keys_url = _url("https", host, port, "/api/login"), _url("https", host, port, "/api/api-keys")
+    login_url = _url("https", offer.host, offer.port, "/api/login")
+    keys_url = _url("https", offer.host, offer.port, "/api/api-keys")
     login = await _post(session, login_url, offer.tls, json={"username": username, "password": password})
     token = login.get("token")
     if not isinstance(token, str):
@@ -125,14 +123,13 @@ async def create_key(
     return Key.from_dict(made)
 
 
-async def exchange_key(
-    session: aiohttp.ClientSession, host: str, port: int, offer: PairingOffer, key: str
-) -> tuple[Hello, Key]:
-    """Check a pasted key by connecting with it over ``offer.tls``, and renew it; returns ``hello`` and the new key.
+async def exchange_key(session: aiohttp.ClientSession, offer: PairingOffer, key: str) -> tuple[Hello, Key]:
+    """Check a pasted key by connecting with it at the offer's address, and renew it; returns ``hello`` and the new key.
 
     The pasted key keeps working until the new one is first used.
     """
-    connection = await Connection.open(session, str(_url("wss", host, port, SOCKET_PATH)), key, offer.tls)
+    url = _url("wss", offer.host, offer.port, SOCKET_PATH)
+    connection = await Connection.open(session, str(url), key, offer.tls)
     try:
         return connection.hello, await connection.rotate_key()
     finally:

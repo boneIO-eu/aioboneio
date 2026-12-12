@@ -81,6 +81,8 @@ def _due(key: Key) -> bool:
 class Client:
     """One controller's areas, devices and entities, kept up to date from an open connection.
 
+    With ``entity_ids``, the controller streams only those entities.
+
     ``tls=None`` speaks plain ``ws://`` and is taken only for a host on the
     loopback; for any other host, and for a host or port that is not one, the
     constructor and ``set_address`` raise ``ValueError`` before anything is sent.
@@ -116,7 +118,7 @@ class Client:
         *,
         tls: ssl.SSLContext | None,
         port: int = 8443,
-        entities: Sequence[str] | None = None,
+        entity_ids: Sequence[str] | None = None,
         on_new_key: Callable[[Key], Awaitable[None]] | None = None,
     ) -> None:
         self._session = session
@@ -143,7 +145,7 @@ class Client:
         self._url = self._address(host, port)
         self.set_key(key)
         self._on_new_key = on_new_key
-        self._filter = list(entities) if entities is not None else None
+        self._filter = list(entity_ids) if entity_ids is not None else None
         self._listeners: list[Callable[[Message], None]] = []
         self._connection: Connection | None = None
         self._ready = False

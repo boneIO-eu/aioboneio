@@ -20,7 +20,8 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
-from aioboneio import Client, Connected, Connection, Message, SnapshotLoaded
+from aioboneio import Client, Connected, Message, SnapshotLoaded
+from aioboneio.connection import Connection
 
 if TYPE_CHECKING:
     from fake import FakeController

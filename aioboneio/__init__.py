@@ -1,7 +1,7 @@
 """Asyncio client for the native API of boneIO Black controllers."""
 
 from .client import Client
-from .connection import PROTOCOL_VERSION, Connection
+from .connection import PROTOCOL_VERSION
 from .errors import (
     BoneIOError,
     CannotConnect,
@@ -42,7 +42,6 @@ from .models import (
     NumberState,
     SelectState,
     SensorState,
-    Snapshot,
     SnapshotLoaded,
     StateChanged,
     SwitchState,
@@ -69,7 +68,6 @@ __all__ = [
     "ClimateState",
     "CommandError",
     "Connected",
-    "Connection",
     "ControllerReady",
     "CoverState",
     "Device",
@@ -96,7 +94,6 @@ __all__ = [
     "RateLimited",
     "SelectState",
     "SensorState",
-    "Snapshot",
     "SnapshotLoaded",
     "StateChanged",
     "SwitchState",

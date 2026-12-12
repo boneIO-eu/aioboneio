@@ -10,7 +10,6 @@ from fake import KEY, FakeController
 from aioboneio import (
     CannotConnect,
     CertificateError,
-    Connection,
     Forbidden,
     InvalidAuth,
     NotConnected,
@@ -20,6 +19,7 @@ from aioboneio import (
     pinned_context,
 )
 from aioboneio import connection as connection_module
+from aioboneio.connection import Connection
 
 
 async def receive(connection: Connection) -> dict[str, Any]:

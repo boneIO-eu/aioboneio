@@ -8,7 +8,8 @@ import pytest
 from conftest import url
 from fake import KEY, FakeController
 
-from aioboneio import CannotConnect, CommandError, Connection, InvalidAuth, NotConnected
+from aioboneio import CannotConnect, CommandError, InvalidAuth, NotConnected
+from aioboneio.connection import Connection
 
 COVER = "boneio_blk_test01_coverc2"
 

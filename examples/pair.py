@@ -32,7 +32,7 @@ async def pair(host: str, port: int, name: str, ca_out: Path) -> None:
             sys.exit(1)
         username = input("User name: ")
         password = getpass.getpass()
-        key = await create_key(session, host, port, offer, username, password, name=name)
+        key = await create_key(session, offer, username, password, name=name)
     if offer.ca is not None:
         ca_out.write_text(ssl.DER_cert_to_PEM_cert(offer.ca))
         print(f"Certificate authority saved to {ca_out}")

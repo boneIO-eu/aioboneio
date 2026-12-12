@@ -15,7 +15,6 @@ from aioboneio import (
     CertificateError,
     Client,
     Connected,
-    Connection,
     Disconnected,
     Forbidden,
     InvalidAuth,
@@ -24,12 +23,13 @@ from aioboneio import (
     NotConnected,
     ProtocolError,
     RateLimited,
-    Snapshot,
     SnapshotLoaded,
     StateChanged,
     UnsupportedVersion,
     pinned_context,
 )
+from aioboneio.connection import Connection
+from aioboneio.models import Snapshot
 
 NEW_KEY = "boneio_pat_new_key"
 
