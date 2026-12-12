@@ -494,3 +494,27 @@ async def test_two_clients_share_nothing(
         await first.stop()
         await second.stop()
         await other.stop()
+
+
+async def test_views_kept_by_a_caller_stay_current(
+    controller: FakeController, client: Client, heard: Heard, examples: dict[str, dict[str, Any]]
+) -> None:
+    areas, devices, entities = client.areas, client.devices, client.entities
+
+    await controller.send({"type": "areas", "areas": [{"id": "kuchnia", "name": "Kitchen"}]})
+    await controller.send(examples["entity_added"])
+    await controller.send(examples["device_updated"])
+    await heard.until(DeviceUpdated)
+
+    assert list(areas) == ["kuchnia"]
+    assert OUT1 in entities
+    assert "blk_test01_output_out1" in devices
+
+    await client.stop()
+    controller.snapshot = {**controller.snapshot, "entities": controller.snapshot["entities"][:1]}
+    await client.start()
+
+    assert list(areas) == ["salon"]
+    assert list(entities) == [COVER]
+    assert len(devices) == 4
+    assert (areas, devices, entities) == (client.areas, client.devices, client.entities)

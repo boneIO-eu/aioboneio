@@ -77,18 +77,22 @@ class Client:
         self._areas: dict[str, Area] = {}
         self._devices: dict[str, Device] = {}
         self._entities: dict[str, Entity] = {}
+        # One view per collection for the life of the client; the dicts are only ever updated in place.
+        self._areas_view = MappingProxyType(self._areas)
+        self._devices_view = MappingProxyType(self._devices)
+        self._entities_view = MappingProxyType(self._entities)
 
     @property
     def areas(self) -> Mapping[str, Area]:
-        return MappingProxyType(self._areas)
+        return self._areas_view
 
     @property
     def devices(self) -> Mapping[str, Device]:
-        return MappingProxyType(self._devices)
+        return self._devices_view
 
     @property
     def entities(self) -> Mapping[str, Entity]:
-        return MappingProxyType(self._entities)
+        return self._entities_view
 
     @property
     def connected(self) -> bool:
@@ -124,9 +128,9 @@ class Client:
             await connection.close()
             self._tell(Disconnected(error=err if isinstance(err, BoneIOError) else None, retrying=False))
             raise
-        self._areas = {area.id: area for area in snapshot.areas}
-        self._devices = {device.id: device for device in snapshot.devices}
-        self._entities = {entity.id: entity for entity in snapshot.entities}
+        _refill(self._areas, {area.id: area for area in snapshot.areas})
+        _refill(self._devices, {device.id: device for device in snapshot.devices})
+        _refill(self._entities, {entity.id: entity for entity in snapshot.entities})
         self._tell(SnapshotLoaded())
         self._reader = asyncio.create_task(self._read(connection))
 
@@ -221,7 +225,7 @@ class Client:
             return DeviceUpdated(device=device)
         if kind == "areas":
             areas = tuple(Area.from_dict(item) for item in _list(message, "areas"))
-            self._areas = {area.id: area for area in areas}
+            _refill(self._areas, {area.id: area for area in areas})
             return AreasChanged(areas=areas)
         if kind == "ready":
             self._ready = True
@@ -235,3 +239,9 @@ class Client:
                 listener(event)
             except Exception:
                 _LOGGER.exception("A listener failed on %s", type(event).__name__)
+
+
+def _refill[T](items: dict[str, T], new: Mapping[str, T]) -> None:
+    """Replace the content of ``items`` in place, so every view of it stays current."""
+    items.clear()
+    items.update(new)
