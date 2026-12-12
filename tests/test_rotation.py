@@ -277,9 +277,77 @@ async def test_a_failed_store_keeps_the_old_key(
     assert [renewed["secret"] for renewed in controller.renewed] == [controller.renewed[0]["secret"], new.secret]
     assert controller.connections == [KEY, new.secret]
     assert await refused(session, controller, controller.renewed[0]["secret"])
-    assert any(record.levelno == logging.ERROR and record.exc_info for record in caplog.records)
+    assert any(record.levelno == logging.WARNING and "OSError" in record.getMessage() for record in caplog.records)
     for secret in (KEY, *(renewed["secret"] for renewed in controller.renewed)):
         assert secret not in caplog.text
+
+
+async def test_a_failed_store_never_logs_the_new_secret(
+    controller: FakeController, clients: MakeClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(aioboneio.client, "ROTATE_CHECK_SECONDS", 0.05)
+    store = Store(controller)
+    failures = 0
+
+    async def echoes_the_secret(key: Key) -> None:
+        nonlocal failures
+        if not failures:
+            failures += 1
+            raise ValueError(f"cannot store {key.secret}")
+        await store(key)
+
+    client = clients(a_key(controller, KEY, lifetime=365, left=10), echoes_the_secret)
+    heard = await started(client)
+    await store.wait()
+    await in_use(heard)
+
+    refused_secret = controller.renewed[0]["secret"]
+    assert refused_secret not in caplog.text
+    assert all(refused_secret not in (record.exc_text or "") for record in caplog.records)
+    assert all(record.exc_info is None for record in caplog.records)
+
+
+async def test_a_key_with_dates_without_a_time_zone_is_read_as_utc(
+    controller: FakeController, clients: MakeClient
+) -> None:
+    store = Store(controller)
+    near = a_key(controller, KEY, lifetime=365, left=10)
+    naive = Key(
+        id=near.id,
+        secret=KEY,
+        created_at=near.created_at.replace(tzinfo=None),
+        expires_at=near.expires_at.replace(tzinfo=None),
+    )
+    client = clients(naive, store)
+
+    heard = await started(client)
+    new = await store.wait()
+    await in_use(heard)
+
+    assert store.connections_then == [[KEY]]
+    assert [type(event) for event in heard.events] == [Disconnected, Connected, SnapshotLoaded]
+    assert controller.connections == [KEY, new.secret]
+
+
+async def test_a_check_that_fails_leaves_the_connection(
+    controller: FakeController, clients: MakeClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def broken() -> datetime:
+        raise RuntimeError("no clock")
+
+    monkeypatch.setattr(aioboneio.client, "_now", broken)
+    store = Store(controller)
+    client = clients(a_key(controller, KEY, lifetime=365, left=10), store)
+
+    heard = await started(client)
+    await client.command(COVER, "open")
+
+    assert client.connected
+    assert heard.events == []
+    assert controller.connections == [KEY]
+    assert renewals(controller) == 0
+    warnings = [record for record in caplog.records if record.levelno >= logging.WARNING]
+    assert len(warnings) == 1 and "RuntimeError" in warnings[0].getMessage()
 
 
 async def test_a_lost_answer_is_asked_for_again(

@@ -48,6 +48,7 @@ from .models import (
     _bool,
     _list,
     _str,
+    _utc,
     _value,
 )
 
@@ -65,6 +66,13 @@ ROTATE_CHECK_SECONDS = 86400.0
 
 def _now() -> datetime:
     return datetime.now(UTC)
+
+
+def _due(key: Key) -> bool:
+    """Whether ``key`` has less than ``ROTATE_BEFORE``, or a third of its lifetime if that is shorter, left."""
+    created, expires = _utc(key.created_at), _utc(key.expires_at)
+    lifetime = expires - created
+    return lifetime > timedelta(0) and expires - _now() < min(ROTATE_BEFORE, lifetime / 3)
 
 
 class Client:
@@ -337,12 +345,19 @@ class Client:
                 await connection.close()
 
     def _renew_if_due(self, connection: Connection) -> None:
-        """Start renewing the key on ``connection`` if it ends soon, it can be stored, and no renewal is under way."""
+        """Start renewing the key on ``connection`` if it ends soon, it can be stored, and no renewal is under way.
+
+        Never raises: a check that fails is logged and leaves the connection as it is.
+        """
         key, on_new_key = self._key, self._on_new_key
         if key is None or on_new_key is None or (self._renewal is not None and not self._renewal.done()):
             return
-        lifetime = key.expires_at - key.created_at
-        if lifetime <= timedelta(0) or key.expires_at - _now() >= min(ROTATE_BEFORE, lifetime / 3):
+        try:
+            due = _due(key)
+        except Exception as err:
+            _LOGGER.warning("Keeping the key: checking whether it is due failed with %s", type(err).__name__)
+            return
+        if not due:
             return
         self._renewal = asyncio.create_task(self._renew(connection, on_new_key))
 
@@ -362,8 +377,9 @@ class Client:
             return
         try:
             await on_new_key(new)
-        except Exception:
-            _LOGGER.exception("Keeping the old key: on_new_key failed to store the new one")
+        except Exception as err:
+            # Only the class: the application's error may carry the new secret it was just handed.
+            _LOGGER.warning("Keeping the old key: on_new_key failed with %s", type(err).__name__)
             return
         if self._running and self._key_changes == changes:
             self.set_key(new)

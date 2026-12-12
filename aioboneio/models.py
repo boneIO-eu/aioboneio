@@ -79,6 +79,11 @@ def _time(data: Mapping[str, Any], key: str) -> datetime:
         value = datetime.fromisoformat(_str(data, key))
     except ValueError:
         raise _wrong(key, "an ISO 8601 time") from None
+    return _utc(value)
+
+
+def _utc(value: datetime) -> datetime:
+    """``value``, read as UTC when it has no time zone."""
     return value if value.tzinfo else value.replace(tzinfo=UTC)
 
 
