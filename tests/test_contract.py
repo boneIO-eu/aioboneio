@@ -263,12 +263,23 @@ async def test_a_renewed_key_replaces_the_old_one(start_server: StartServer, con
     server = await start_server("blk_c1")
     first, first_events = await connect(server)
 
+    output = next(e for e in first.entities.values() if e.platform == "switch" and e.source == "output")
+
     new = await first.rotate_key()
+    # The old key keeps working until the new one is first used.
+    await first.command(output.id, "turn_off")
+    assert not any(isinstance(event, Disconnected) for event in first_events.events)
+    assert first.connected
+
     second, _ = await connect(server, key=new)
+    connected = asyncio.get_running_loop().time()
 
     dropped = await first_events.first(Disconnected, seconds=10)
+    waited = asyncio.get_running_loop().time() - connected
     assert isinstance(dropped.error, InvalidAuth)
     assert dropped.retrying is False
+    # Within the document's 5 s, plus 1 s for the test's own scheduling.
+    assert waited <= 6, f"the old key's connection closed {waited:.1f} s after the new key was used"
     assert second.connected
 
 
