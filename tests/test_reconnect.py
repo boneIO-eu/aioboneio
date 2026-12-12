@@ -26,6 +26,7 @@ from aioboneio import (
     RateLimited,
     Snapshot,
     SnapshotLoaded,
+    StateChanged,
     UnsupportedVersion,
     pinned_context,
 )
@@ -711,3 +712,137 @@ async def test_a_failure_applying_a_message_reconnects(
     assert told(heard) == [(Disconnected, ProtocolError, True), (Connected, None, None), (SnapshotLoaded, None, None)]
     assert client.connected
     assert any(record.exc_info is not None for record in caplog.records)
+
+
+@pytest.mark.parametrize("kind", [Connected, SnapshotLoaded, StateChanged])
+async def test_a_listener_raising_cancelled_error_stops_nothing(
+    controller: FakeController,
+    client: Client,
+    examples: dict[str, dict[str, Any]],
+    caplog: pytest.LogCaptureFixture,
+    kind: type[Message],
+) -> None:
+    def cancelled(event: Message) -> None:
+        if isinstance(event, kind):
+            # What the result() of a cancelled future raises; no cancellation of the client's task.
+            raise asyncio.CancelledError()
+
+    client.listen(cancelled)
+    heard = Heard()
+    client.listen(heard)
+    tasks = client_side_tasks()
+
+    async with asyncio.timeout(5):
+        await client.start()
+    await controller.send(examples["state"])
+    await controller.send(examples["state"])
+    await heard.until(StateChanged)
+    await heard.until(StateChanged)
+
+    assert client.connected
+    assert [type(event) for event in heard.events] == [Connected, SnapshotLoaded, StateChanged, StateChanged]
+    assert any(record.getMessage() == f"A listener failed on {kind.__name__}" for record in caplog.records)
+    await client.stop()
+    assert client_side_tasks() == tasks
+    async with asyncio.timeout(5):
+        await controller.idle.wait()
+
+
+async def test_a_run_ended_by_a_stray_cancellation_leaves_the_client_stopped(
+    controller: FakeController, client: Client, examples: dict[str, dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original_subscribe, original_change = Connection.subscribe, Client._change
+    strays = [asyncio.CancelledError(), asyncio.CancelledError()]
+
+    async def subscribe(self: Connection, entities: Any = None) -> Snapshot:
+        if len(strays) == 2:
+            raise strays.pop()
+        return await original_subscribe(self, entities)
+
+    def change(self: Client, kind: Any, message: dict[str, Any]) -> Message | None:
+        if strays:
+            raise strays.pop()
+        return original_change(self, kind, message)
+
+    monkeypatch.setattr(Connection, "subscribe", subscribe)
+    monkeypatch.setattr(Client, "_change", change)
+    heard = Heard()
+    client.listen(heard)
+    tasks = client_side_tasks()
+
+    with pytest.raises(NotConnected):
+        async with asyncio.timeout(5):
+            await client.start()
+    assert client_side_tasks() == tasks
+    async with asyncio.timeout(5):
+        await controller.idle.wait()
+
+    await client.start()
+    await controller.send(examples["state"])
+    assert await heard.until(Disconnected) == Disconnected(error=None, retrying=False)
+    async with asyncio.timeout(5):
+        await controller.idle.wait()
+
+    await client.start()
+    assert client.connected
+    await client.stop()
+    assert client_side_tasks() == tasks
+
+
+async def test_a_failure_while_connecting_is_logged_as_what_it_is(
+    controller: FakeController,
+    client: Client,
+    heard: Heard,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    original = Connection.open
+    failures = [RuntimeError("Session is closed")]
+
+    async def fails_once(*args: Any, **kwargs: Any) -> Connection:
+        if failures:
+            raise failures.pop()
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(Connection, "open", fails_once)
+
+    await controller.close(1011)
+    await heard.until(SnapshotLoaded)
+
+    failed = [record for record in caplog.records if record.exc_info is not None]
+    assert [record.getMessage() for record in failed] == ["The client failed; ending the connection"]
+    assert told(heard)[1] == (Disconnected, ProtocolError, True)
+
+
+async def test_a_change_during_an_attempt_that_fails_tells_the_failure_once(
+    controller: FakeController, client: Client, heard: Heard, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    port = controller.port
+    original = Connection.open
+    opened, third = 0, asyncio.Event()
+
+    async def changes_on_the_second(*args: Any, **kwargs: Any) -> Connection:
+        nonlocal opened
+        opened += 1
+        if opened == 2:
+            client.set_key(KEY)
+        try:
+            return await original(*args, **kwargs)
+        finally:
+            if opened == 3:
+                third.set()
+
+    monkeypatch.setattr(Connection, "open", changes_on_the_second)
+
+    await controller.stop()
+    async with asyncio.timeout(5):
+        await third.wait()
+    await controller.start(port=port)
+    await heard.until(SnapshotLoaded)
+
+    assert told(heard) == [
+        (Disconnected, NotConnected, True),
+        (Disconnected, CannotConnect, True),
+        (Connected, None, None),
+        (SnapshotLoaded, None, None),
+    ]

@@ -316,8 +316,8 @@ class Client:
                     error = err
                 except Exception as err:
                     # Whatever breaks the run still ends the connection, is told, and is tried again.
-                    _LOGGER.exception("Connecting again: the client failed on a message from the controller")
-                    error = ProtocolError("the client failed on a message from the controller")
+                    _LOGGER.exception("The client failed; ending the connection")
+                    error = ProtocolError("the client failed")
                     error.__cause__ = err
                 if not self._running:
                     # Stopped, though a timeout turned the cancel into an error.
@@ -327,7 +327,6 @@ class Client:
                     if connection is not None:
                         await self._drop(connection, None, retrying=True)
                         connection = None
-                    self._told = (None, True)
                     continue
                 first = self._started is not None
                 retrying = not first and not isinstance(error, _FINAL)
@@ -336,8 +335,7 @@ class Client:
                     await self._drop(connection, error, retrying=retrying)
                     connection = None
                 elif not first and self._told != (type(error), retrying):
-                    self._tell(Disconnected(error=error, retrying=retrying))
-                self._told = (type(error), retrying)
+                    self._lost(error, retrying=retrying)
                 if first:
                     self._running = False
                     self._settle_start(error)
@@ -353,14 +351,19 @@ class Client:
                             await self._wake.wait()
                     failures += 1
         finally:
-            if self._renewal is not None:
-                self._renewal.cancel()
-                await asyncio.wait([self._renewal])
-            if connection is not None:
-                if self._connection is connection:
+            # However the run ended, it leaves the client stopped, no start() waiting and no connection open.
+            self._running = False
+            self._settle_start(NotConnected())
+            try:
+                if self._renewal is not None:
+                    self._renewal.cancel()
+                    await asyncio.wait([self._renewal])
+                if connection is not None and self._connection is connection:
                     self._connection = None
-                    self._tell(Disconnected(error=None, retrying=False))
-                await connection.close()
+                    self._lost(None, retrying=False)
+            finally:
+                if connection is not None:
+                    await connection.close()
 
     def _renew_if_due(self, connection: Connection) -> None:
         """Start renewing the key on ``connection`` if it ends soon, it can be stored, and no renewal is under way.
@@ -405,8 +408,13 @@ class Client:
     async def _drop(self, connection: Connection, error: BoneIOError | None, *, retrying: bool) -> None:
         """Tell the loss of ``connection`` once nothing can use it any more, then close it."""
         self._connection = None
-        self._tell(Disconnected(error=error, retrying=retrying))
+        self._lost(error, retrying=retrying)
         await connection.close()
+
+    def _lost(self, error: BoneIOError | None, *, retrying: bool) -> None:
+        """Tell ``Disconnected`` with ``error`` and ``retrying``, and keep what was told."""
+        self._told = (None if error is None else type(error), retrying)
+        self._tell(Disconnected(error=error, retrying=retrying))
 
     def _settle_start(self, error: BoneIOError | None) -> None:
         """End the wait of ``start()``, if it still waits, with ``error`` or with success."""
@@ -480,7 +488,8 @@ class Client:
         for listener in list(self._listeners):
             try:
                 listener(event)
-            except Exception:
+            except (Exception, asyncio.CancelledError):
+                # Called synchronously, a listener cannot be cancelled: its CancelledError is a failure like any other.
                 _LOGGER.exception("A listener failed on %s", type(event).__name__)
 
 
