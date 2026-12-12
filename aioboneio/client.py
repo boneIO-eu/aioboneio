@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import ssl
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
@@ -14,7 +15,16 @@ from typing import Any
 import aiohttp
 
 from .connection import Connection
-from .errors import BoneIOError, NotConnected, ProtocolError
+from .errors import (
+    BoneIOError,
+    CertificateError,
+    Forbidden,
+    InvalidAuth,
+    NotConnected,
+    ProtocolError,
+    RateLimited,
+    UnsupportedVersion,
+)
 from .models import (
     Area,
     AreasChanged,
@@ -41,6 +51,11 @@ from .models import (
 
 _LOGGER = logging.getLogger(__name__)
 
+# Seconds between attempts to connect again, one after another; the last is repeated.
+BACKOFF_SECONDS = (1, 2, 4, 8, 16, 32, 60)
+# Errors a new attempt with the same address and key cannot mend.
+_FINAL = (InvalidAuth, CertificateError, UnsupportedVersion)
+
 
 class Client:
     """One controller's areas, devices and entities, kept up to date from an open connection.
@@ -48,6 +63,12 @@ class Client:
     Listeners are called synchronously, in the order they were added, with each
     ``Message``. ``connected`` is true from ``Connected`` until ``Disconnected``;
     ``ready`` is never true while ``connected`` is false.
+
+    From ``start()`` to ``stop()`` one task owns the connection: it connects
+    again after a loss, waiting ``BACKOFF_SECONDS`` between attempts, until an
+    error a retry cannot mend halts it. Every loss is told once; a failed attempt
+    is told only when its error class or ``retrying`` differs from what was told
+    last. The picture stays as it was until the next snapshot replaces it.
     """
 
     def __init__(
@@ -62,16 +83,23 @@ class Client:
         on_new_key: Callable[[Key], Awaitable[None]] | None = None,
     ) -> None:
         self._session = session
-        self._url = f"{'ws' if tls is None else 'wss'}://{host}:{port}/api/native/ws"
         self._tls = tls
-        # A bare secret has no dates, so only a Key is ever renewed on its own.
-        self._secret = key.secret if isinstance(key, Key) else key
-        self._key = key if isinstance(key, Key) else None
+        # The latest run; it waits for the one before it, so only one ever holds a connection.
+        self._task: asyncio.Task[None] | None = None
+        # True from start() to stop(), also while halted.
+        self._running = False
+        # True once the run gave up on an error a retry cannot mend, from before that is told.
+        self._halted = False
+        # What start() waits for until the first snapshot is loaded.
+        self._started: asyncio.Future[None] | None = None
+        # The error class and ``retrying`` of the last Disconnected told since the last Connected.
+        self._told: tuple[type[BoneIOError] | None, bool] | None = None
+        self._host, self._port = host, port
+        self.set_key(key)
         self._on_new_key = on_new_key
         self._filter = list(entities) if entities is not None else None
         self._listeners: list[Callable[[Message], None]] = []
         self._connection: Connection | None = None
-        self._reader: asyncio.Task[None] | None = None
         self._ready = False
         self.hello: Hello | None = None
         self._areas: dict[str, Area] = {}
@@ -112,38 +140,45 @@ class Client:
 
         return leave
 
+    def set_address(self, host: str, port: int | None = None) -> None:
+        """Connect to ``host`` and ``port`` (the present one for ``None``) from now on, at once if running."""
+        self._host = host
+        if port is not None:
+            self._port = port
+        self._restart()
+
+    def set_key(self, key: Key | str) -> None:
+        """Connect with ``key`` from now on, at once if running."""
+        # A bare secret has no dates, so only a Key is ever renewed on its own.
+        self._secret = key.secret if isinstance(key, Key) else key
+        self._key = key if isinstance(key, Key) else None
+        self._restart()
+
     async def start(self) -> None:
-        """Connect, load the picture and start reading; on failure raise and leave nothing running."""
-        if self._connection is not None:
+        """Connect and load the picture, then keep connected until ``stop()``.
+
+        A failure of this first connection is raised, never retried, and leaves nothing running.
+        """
+        if self._running and not self._halted:
             raise RuntimeError("the client is started already")
-        connection = await Connection.open(self._session, self._url, self._secret, self._tls)
-        self._connection = connection
-        self.hello = connection.hello
-        self._ready = connection.hello.ready
-        self._tell(Connected(hello=connection.hello))
+        self._running, self._halted = True, False
+        self._started = started = asyncio.get_running_loop().create_future()
+        self._task = asyncio.create_task(self._run(self._task))
         try:
-            snapshot = await connection.subscribe(self._filter)
-        except BaseException as err:
-            self._connection = None
-            await connection.close()
-            self._tell(Disconnected(error=err if isinstance(err, BoneIOError) else None, retrying=False))
+            await started
+        except BaseException:
+            await self.stop()
             raise
-        _refill(self._areas, {area.id: area for area in snapshot.areas})
-        _refill(self._devices, {device.id: device for device in snapshot.devices})
-        _refill(self._entities, {entity.id: entity for entity in snapshot.entities})
-        self._tell(SnapshotLoaded())
-        self._reader = asyncio.create_task(self._read(connection))
 
     async def stop(self) -> None:
-        """Close the connection and end the reader; tells ``Disconnected`` only if the connection was open."""
-        connection, reader = self._connection, self._reader
-        self._connection = self._reader = None
-        if reader is not None:
-            reader.cancel()
-            await asyncio.wait([reader])
-        if connection is not None:
-            await connection.close()
-            self._tell(Disconnected(error=None, retrying=False))
+        """End the connection and every task of the client before returning.
+
+        Tells ``Disconnected`` only if the connection was open.
+        """
+        self._running = False
+        if self._task is not None:
+            self._task.cancel()
+            await asyncio.wait([self._task])
 
     async def command(self, entity_id: str, command: str, args: Mapping[str, Any] | None = None) -> None:
         """Tell an entity to do one of its ``commands``; the effect comes later as a ``StateChanged``."""
@@ -166,14 +201,89 @@ class Client:
             raise NotConnected()
         return self._connection
 
-    async def _read(self, connection: Connection) -> None:
+    def _restart(self) -> None:
+        """Connect again at once with the present address and key, if the client is running."""
+        previous = self._task
+        if not self._running or previous is None:
+            return
+        if self._halted:
+            # Whatever the new run meets is news to the listeners.
+            self._told = None
+            self._halted = False
+        self._task = asyncio.create_task(self._run(previous))
+        previous.cancel()
+
+    async def _run(self, previous: asyncio.Task[None] | None) -> None:
+        """Hold a connection until stopped, replaced by a newer run, or halted by an error a retry cannot mend."""
+        connection: Connection | None = None
         try:
+            if previous is not None:
+                await asyncio.wait([previous])
+            failures = 0
             while True:
-                self._apply(await connection.receive())
-        except BoneIOError as err:
-            await connection.close()
-            self._connection = None
-            self._tell(Disconnected(error=err, retrying=False))
+                try:
+                    url = f"{'ws' if self._tls is None else 'wss'}://{self._host}:{self._port}/api/native/ws"
+                    connection = await Connection.open(self._session, url, self._secret, self._tls)
+                    self._connection = connection
+                    self.hello = connection.hello
+                    self._ready = connection.hello.ready
+                    self._told = None
+                    self._tell(Connected(hello=connection.hello))
+                    snapshot = await connection.subscribe(self._filter)
+                    _refill(self._areas, {area.id: area for area in snapshot.areas})
+                    _refill(self._devices, {device.id: device for device in snapshot.devices})
+                    _refill(self._entities, {entity.id: entity for entity in snapshot.entities})
+                    self._tell(SnapshotLoaded())
+                    failures = 0
+                    self._settle_start(None)
+                    while True:
+                        self._apply(await connection.receive())
+                except BoneIOError as err:
+                    error = err
+                except Exception as err:
+                    # Whatever breaks the run still ends the connection, is told, and is tried again.
+                    _LOGGER.exception("Connecting again: the client failed on a message from the controller")
+                    error = ProtocolError("the client failed on a message from the controller")
+                    error.__cause__ = err
+                first = self._started is not None
+                retrying = not first and not isinstance(error, _FINAL)
+                self._halted = not first and not retrying
+                if connection is not None:
+                    self._connection = None
+                    self._tell(Disconnected(error=error, retrying=retrying))
+                    await connection.close()
+                    connection = None
+                elif not first and self._told != (type(error), retrying):
+                    self._tell(Disconnected(error=error, retrying=retrying))
+                self._told = (type(error), retrying)
+                if first:
+                    self._settle_start(error)
+                    return
+                if not retrying:
+                    return
+                await asyncio.sleep(_delay(error, failures))
+                failures += 1
+        finally:
+            if previous is not None and not previous.done():
+                # Cancelled while waiting for it: whoever waits for this run waits for that one too.
+                await asyncio.wait([previous])
+            if connection is not None:
+                if self._connection is connection:
+                    self._connection = None
+                    self._tell(Disconnected(error=None, retrying=self._running))
+                await connection.close()
+            if not self._running:
+                self._settle_start(NotConnected())
+
+    def _settle_start(self, error: BoneIOError | None) -> None:
+        """End the wait of ``start()``, if it still waits, with ``error`` or with success."""
+        started, self._started = self._started, None
+        if started is None or started.done():
+            return
+        if error is None:
+            started.set_result(None)
+        else:
+            started.set_exception(error)
 
     def _apply(self, message: dict[str, Any]) -> None:
         kind = message.get("type")
@@ -239,6 +349,19 @@ class Client:
                 listener(event)
             except Exception:
                 _LOGGER.exception("A listener failed on %s", type(event).__name__)
+
+
+def _delay(error: BoneIOError, failures: int) -> float:
+    """Seconds to wait after ``error`` that followed ``failures`` failed attempts in a row."""
+    if isinstance(error, Forbidden):
+        # A controller whose native API is turned off: ask now and then whether it is back on.
+        backoff = BACKOFF_SECONDS[-1]
+    else:
+        backoff = BACKOFF_SECONDS[min(failures, len(BACKOFF_SECONDS) - 1)]
+    delay = backoff * random.uniform(0.8, 1.2)
+    if isinstance(error, RateLimited) and error.retry_after is not None:
+        delay = max(delay, error.retry_after)
+    return delay
 
 
 def _refill[T](items: dict[str, T], new: Mapping[str, T]) -> None:

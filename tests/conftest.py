@@ -1,5 +1,6 @@
-"""The protocol document's examples, certificates and a TLS server to test trust with, and a fake controller."""
+"""The protocol document's examples, certificates, a TLS server to test trust with, a fake controller and a client."""
 
+import asyncio
 import json
 import re
 import ssl
@@ -19,7 +20,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
-from aioboneio import Connection
+from aioboneio import Client, Connected, Connection, Message, SnapshotLoaded
 
 if TYPE_CHECKING:
     from fake import FakeController
@@ -229,3 +230,55 @@ async def connection(controller: "FakeController", session: aiohttp.ClientSessio
     connection = await Connection.open(session, url(controller), KEY, None)
     yield connection
     await connection.close()
+
+
+class Heard:
+    """A listener that keeps every event and lets a test wait for the next one."""
+
+    def __init__(self) -> None:
+        self.events: list[Message] = []
+        self._queue: asyncio.Queue[Message] = asyncio.Queue()
+
+    def __call__(self, event: Message) -> None:
+        self.events.append(event)
+        self._queue.put_nowait(event)
+
+    async def next(self) -> Message:
+        async with asyncio.timeout(5):
+            return await self._queue.get()
+
+    async def until(self, kind: type[Message]) -> Message:
+        while not isinstance(event := await self.next(), kind):
+            pass
+        return event
+
+
+def make_client(controller: "FakeController", session: aiohttp.ClientSession, **options: Any) -> Client:
+    from fake import KEY
+
+    return Client(session, "127.0.0.1", KEY, tls=None, port=controller.port, **options)
+
+
+@pytest.fixture
+async def client(controller: "FakeController", session: aiohttp.ClientSession) -> AsyncIterator[Client]:
+    client = make_client(controller, session)
+    yield client
+    await client.stop()
+
+
+@pytest.fixture
+async def heard(client: Client) -> Heard:
+    """A listener of ``client``, which is started with it; the start's two events are taken already."""
+    heard = Heard()
+    client.listen(heard)
+    await client.start()
+    assert [type(await heard.next()) for _ in range(2)] == [Connected, SnapshotLoaded]
+    heard.events.clear()
+    return heard
+
+
+def client_side_tasks() -> int:
+    """The running tasks but those of the fake controller's HTTP server."""
+    return sum(
+        not getattr(task.get_coro(), "__qualname__", "").startswith("RequestHandler.") for task in asyncio.all_tasks()
+    )

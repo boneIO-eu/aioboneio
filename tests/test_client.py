@@ -1,11 +1,11 @@
 import asyncio
-from collections.abc import AsyncIterator, Callable
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import aiohttp
 import pytest
-from conftest import Authority, MakeLeaf, ServerContext
+from conftest import Authority, Heard, MakeLeaf, ServerContext, client_side_tasks, make_client
 from fake import KEY, FakeController
 
 from aioboneio import (
@@ -36,49 +36,6 @@ LAMP = "boneio_blk_test01_can_outputcan_s1_led1"
 OUT1 = "boneio_blk_test01_outputout1"
 
 
-class Heard:
-    """A listener that keeps every event and lets a test wait for the next one."""
-
-    def __init__(self) -> None:
-        self.events: list[Message] = []
-        self._queue: asyncio.Queue[Message] = asyncio.Queue()
-
-    def __call__(self, event: Message) -> None:
-        self.events.append(event)
-        self._queue.put_nowait(event)
-
-    async def next(self) -> Message:
-        async with asyncio.timeout(5):
-            return await self._queue.get()
-
-    async def until(self, kind: type[Message]) -> Message:
-        while not isinstance(event := await self.next(), kind):
-            pass
-        return event
-
-
-def make_client(controller: FakeController, session: aiohttp.ClientSession, **options: Any) -> Client:
-    return Client(session, "127.0.0.1", KEY, tls=None, port=controller.port, **options)
-
-
-@pytest.fixture
-async def client(controller: FakeController, session: aiohttp.ClientSession) -> AsyncIterator[Client]:
-    client = make_client(controller, session)
-    yield client
-    await client.stop()
-
-
-@pytest.fixture
-async def heard(client: Client) -> Heard:
-    """A listener of ``client``, which is started with it; the start's two events are taken already."""
-    heard = Heard()
-    client.listen(heard)
-    await client.start()
-    assert [type(await heard.next()) for _ in range(2)] == [Connected, SnapshotLoaded]
-    heard.events.clear()
-    return heard
-
-
 async def test_start_loads_the_snapshot(client: Client) -> None:
     heard = Heard()
     client.listen(heard)
@@ -94,13 +51,6 @@ async def test_start_loads_the_snapshot(client: Client) -> None:
     assert client.connected and client.ready
     with pytest.raises(TypeError):
         client.entities[COVER] = client.entities[LAMP]  # type: ignore[index]
-
-
-def client_side_tasks() -> int:
-    """The running tasks but those of the fake controller's HTTP server."""
-    return sum(
-        not getattr(task.get_coro(), "__qualname__", "").startswith("RequestHandler.") for task in asyncio.all_tasks()
-    )
 
 
 async def test_a_failed_start_leaves_nothing_running(controller: FakeController, client: Client) -> None:
