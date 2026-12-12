@@ -205,13 +205,16 @@ async def test_one_renewal_at_a_time(
     assert client_side_tasks() == tasks
 
 
-async def test_a_key_set_meanwhile_wins_over_the_renewal(controller: FakeController, clients: MakeClient) -> None:
-    asked, release, stored = asyncio.Event(), asyncio.Event(), asyncio.Event()
+async def test_a_stored_key_is_used_though_another_was_set_while_it_was_stored(
+    controller: FakeController, clients: MakeClient
+) -> None:
+    asked, release = asyncio.Event(), asyncio.Event()
+    stored: list[Key] = []
 
     async def slow_store(key: Key) -> None:
         asked.set()
         await release.wait()
-        stored.set()
+        stored.append(key)
 
     client = clients(a_key(controller, KEY, lifetime=365, left=10), slow_store)
     heard = await started(client)
@@ -222,12 +225,85 @@ async def test_a_key_set_meanwhile_wins_over_the_renewal(controller: FakeControl
     await heard.until(SnapshotLoaded)
 
     release.set()
-    async with asyncio.timeout(5):
-        await stored.wait()
+    await in_use(heard)
+
+    assert controller.connections == [KEY, OTHER_KEY, stored[0].secret]
+    assert client.connected
+
+
+async def test_a_key_set_before_the_store_gives_the_renewal_up(
+    controller: FakeController, clients: MakeClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = Store(controller)
+    client = clients(a_key(controller, KEY, lifetime=365, left=10), store)
+    a_key(controller, OTHER_KEY, lifetime=365, left=200)
+    original = Connection.rotate_key
+
+    async def set_as_it_answers(self: Connection) -> Key:
+        new = await original(self)
+        # Lands between the controller's answer and the call of on_new_key.
+        client.set_key(OTHER_KEY)
+        return new
+
+    monkeypatch.setattr(Connection, "rotate_key", set_as_it_answers)
+
+    heard = await started(client)
+    await heard.until(SnapshotLoaded)
     await client.command(COVER, "open")
 
+    assert renewals(controller) == 1
+    assert store.keys == []
     assert controller.connections == [KEY, OTHER_KEY]
-    assert client.connected
+
+
+async def test_a_stop_while_the_key_is_stored_keeps_the_old_key(
+    controller: FakeController, clients: MakeClient
+) -> None:
+    asked, cancelled = asyncio.Event(), asyncio.Event()
+
+    async def store_never(key: Key) -> None:
+        asked.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    client = clients(a_key(controller, KEY, lifetime=365, left=10), store_never)
+    await started(client)
+    async with asyncio.timeout(5):
+        await asked.wait()
+
+    await client.stop()
+    await client.start()
+
+    assert cancelled.is_set()
+    assert controller.connections == [KEY, KEY]
+
+
+async def test_a_key_stored_as_the_client_stops_is_used_at_the_next_start(
+    controller: FakeController, clients: MakeClient
+) -> None:
+    stored: list[Key] = []
+    stopping: list[asyncio.Task[None]] = []
+    asked = asyncio.Event()
+
+    async def store_as_it_stops(key: Key) -> None:
+        stored.append(key)
+        stopping.append(asyncio.create_task(client.stop()))
+        asked.set()
+        # The stop begins before this returns, and cancels the renewal only after.
+        await asyncio.sleep(0)
+
+    client = clients(a_key(controller, KEY, lifetime=365, left=10), store_as_it_stops)
+    await started(client)
+    async with asyncio.timeout(5):
+        await asked.wait()
+        await stopping[0]
+
+    await client.start()
+
+    assert controller.connections == [KEY, stored[0].secret]
 
 
 async def test_without_somewhere_to_store_it_the_key_is_not_renewed(

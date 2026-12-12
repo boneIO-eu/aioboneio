@@ -99,9 +99,13 @@ class Client:
     last. The picture stays as it was until the next snapshot replaces it.
 
     With ``on_new_key``, a ``Key`` near its end is renewed on the open connection:
-    the new key goes to ``on_new_key`` first and is used only once that returned,
-    unless the key was changed or the client stopped meanwhile. One renewal runs at
-    a time, and none after ``stop()`` returned.
+    the new key goes to ``on_new_key`` first and is used once that returned, even
+    if the key was changed or the client stopped while it ran (a stopped client
+    keeps it for its next ``start()``). A renewal that finds the key changed or the
+    client stopped before ``on_new_key`` is called is given up. One renewal runs at
+    a time, and none after ``stop()`` returned. ``on_new_key`` must store the key
+    and return, or leave its store untouched and raise; it must not call ``stop()``,
+    which cancels the renewal it runs in, and must let cancellation through.
     """
 
     def __init__(
@@ -383,14 +387,16 @@ class Client:
             return
         if not due:
             return
-        self._renewal = asyncio.create_task(self._renew(connection, on_new_key))
+        self._renewal = asyncio.create_task(self._renew(connection, on_new_key, self._key_changes))
 
-    async def _renew(self, connection: Connection, on_new_key: Callable[[Key], Awaitable[None]]) -> None:
-        """Renew the key, hand the new one to ``on_new_key``, then use it if the key is still the one renewed.
+    async def _renew(self, connection: Connection, on_new_key: Callable[[Key], Awaitable[None]], changes: int) -> None:
+        """Renew the key, hand the new one to ``on_new_key``, then use it from then on.
 
-        A failure leaves the old key in use; the next check tries again.
+        ``changes`` is the count of ``set_key`` calls when the renewal was decided. If it moved, or the client
+        stopped, before ``on_new_key`` is called, the renewal is given up: nothing was stored. Once ``on_new_key``
+        returned, the new key is used whatever happened meanwhile, so the client never parts from what the
+        application stored. A failure, or a cancelled ``on_new_key``, leaves the old key; the next check tries again.
         """
-        changes = self._key_changes
         try:
             new = await connection.rotate_key()
         except CommandError as err:
@@ -399,14 +405,16 @@ class Client:
         except BoneIOError as err:
             _LOGGER.warning("Keeping the old key: renewing it failed with %s", type(err).__name__)
             return
+        if self._key_changes != changes or not self._running:
+            return
         try:
             await on_new_key(new)
         except Exception as err:
             # Only the class: the application's error may carry the new secret it was just handed.
             _LOGGER.warning("Keeping the old key: on_new_key failed with %s", type(err).__name__)
             return
-        if self._running and self._key_changes == changes:
-            self.set_key(new)
+        # On a stopped client this only keeps it for the next start().
+        self.set_key(new)
 
     async def _drop(self, connection: Connection, error: BoneIOError | None, *, retrying: bool) -> None:
         """Tell the loss of ``connection`` once nothing can use it any more, then close it."""
