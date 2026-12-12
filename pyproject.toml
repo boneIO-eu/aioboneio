@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aioboneio"
+description = "Async client for the native API of boneIO Black controllers"
+readme = "README.md"
+requires-python = ">=3.13"
+license = "Apache-2.0"
+dependencies = ["aiohttp>=3.14.3"]
+dynamic = ["version"]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=9.2",
+    "pytest-asyncio>=1.5",
+    "cryptography>=51.0",
+    "mypy>=2.4",
+    "ruff>=0.17",
+    "build>=1.6",
+    "twine>=7.0",
+]
+
+[tool.setuptools]
+packages = ["aioboneio"]
+package-data = { aioboneio = ["py.typed"] }
+
+[tool.setuptools.dynamic]
+version = { attr = "aioboneio.__version__" }
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.mypy]
+strict = true
+files = ["aioboneio"]
+explicit_package_bases = true
+
+[tool.ruff]
+line-length = 120
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
