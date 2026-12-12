@@ -119,13 +119,17 @@ class Connection:
         answer = asyncio.get_running_loop().create_future()
         self._waiting[request_id] = answer
         try:
-            await self._send({**message, "id": request_id})
             async with asyncio.timeout(timeout):
+                # The send counts too: it blocks while the controller does not read.
+                await self._send({**message, "id": request_id})
                 result: dict[str, Any] = await answer
         except TimeoutError as err:
             raise CannotConnect("no answer came in time") from err
         finally:
             del self._waiting[request_id]
+            # The connection may have ended while the send was blocked; the caller has its error already.
+            if answer.done() and not answer.cancelled():
+                answer.exception()
         if result.get("ok") is not True:
             raise CommandError(str(result.get("error")))
         return result

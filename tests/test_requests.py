@@ -1,4 +1,5 @@
 import asyncio
+import gc
 from datetime import datetime
 from typing import Any
 
@@ -127,3 +128,55 @@ async def test_a_request_on_a_closed_connection_is_not_connected(
     with pytest.raises(error):
         await connection.command(COVER, "open")
     await connection.close()
+
+
+async def test_a_send_that_blocks_is_bounded_by_the_timeout(
+    connection: Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def blocked(message: dict[str, Any]) -> None:
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(connection._ws, "send_json", blocked)
+
+    with pytest.raises(CannotConnect):
+        async with asyncio.timeout(5):
+            await connection.request({"type": "command", "entity": COVER, "command": "open"}, timeout=0.05)
+
+    assert connection._waiting == {}
+
+
+async def test_a_connection_that_ends_during_a_blocked_send_leaves_nothing_unretrieved(
+    controller: FakeController, session: aiohttp.ClientSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loop = asyncio.get_running_loop()
+    reported: list[dict[str, Any]] = []
+    loop.set_exception_handler(lambda loop, context: reported.append(context))
+    connection = await Connection.open(session, url(controller), KEY, None)
+    sending, released = asyncio.Event(), asyncio.Event()
+
+    async def blocked(message: dict[str, Any]) -> None:
+        sending.set()
+        await released.wait()
+        raise ConnectionResetError("Cannot write to closing transport")
+
+    monkeypatch.setattr(connection._ws, "send_json", blocked)
+    waiting = asyncio.create_task(
+        connection.request({"type": "command", "entity": COVER, "command": "open"}, timeout=10)
+    )
+    async with asyncio.timeout(5):
+        await sending.wait()
+        await controller.close(1001)
+        with pytest.raises(NotConnected):
+            await connection.receive()
+    released.set()
+
+    with pytest.raises(NotConnected) as caught:
+        await waiting
+    assert caught.value.code == 1001
+    assert connection._waiting == {}
+
+    await connection.close()
+    del connection, waiting, caught
+    gc.collect()
+    loop.set_exception_handler(None)
+    assert [context["message"] for context in reported] == []
