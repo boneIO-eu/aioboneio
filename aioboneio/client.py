@@ -84,14 +84,16 @@ class Client:
     ) -> None:
         self._session = session
         self._tls = tls
-        # The latest run; it waits for the one before it, so only one ever holds a connection.
+        # The one task that holds the connection from start() to stop(); only stop() cancels it.
         self._task: asyncio.Task[None] | None = None
         # True from start() to stop(), also while halted.
         self._running = False
         # True once the run gave up on an error a retry cannot mend, from before that is told.
         self._halted = False
-        # How many times stop() was called; a run that sees it change was stopped, not replaced.
+        # How many times stop() was called; a start() that sees it change was overtaken by a stop().
         self._stops = 0
+        # Set to end the run's wait between attempts, or its park while halted, at once.
+        self._wake = asyncio.Event()
         # What start() waits for until the first snapshot is loaded.
         self._started: asyncio.Future[None] | None = None
         # The error class and ``retrying`` of the last Disconnected told since the last Connected.
@@ -159,34 +161,45 @@ class Client:
     async def start(self) -> None:
         """Connect and load the picture, then keep connected until ``stop()``.
 
-        A failure of this first connection is raised, never retried, and leaves nothing running.
+        A failure of this first connection is raised, never retried. Whenever ``start()`` raises,
+        or is cancelled, the client is left stopped, unless a later ``start()`` has taken over.
         """
+        stops = self._stops
+        while not self._running and self._task is not None and not self._task.done():
+            # A stop() is still ending the run; the next one starts only once it has.
+            await asyncio.wait([self._task])
+        if self._stops != stops:
+            raise NotConnected()
         if self._running and not self._halted:
             raise RuntimeError("the client is started already")
         self._running, self._halted = True, False
         self._started = started = asyncio.get_running_loop().create_future()
-        self._task = asyncio.create_task(self._run(self._task, self._stops))
+        if self._task is None or self._task.done():
+            self._task = asyncio.create_task(self._run())
+        else:
+            self._wake.set()
         try:
             await started
         except BaseException:
-            # Still the waiting start, so cancelled itself: end what it began. A failed first
-            # connection or a stop() has settled it, and the run that settled it has ended.
-            if self._started is started:
+            if self._stops == stops:
                 await self.stop()
             raise
 
     async def stop(self) -> None:
-        """End the connection and every task of the client before returning.
+        """End the connection and the client's task before returning, however often it is called.
 
         Tells ``Disconnected`` only if the connection was open. A ``start()`` still waiting raises
-        ``NotConnected``. Called again before the first returned, it waits for the same end.
+        ``NotConnected``.
         """
-        self._running = False
         self._stops += 1
-        self._settle_start(NotConnected())
         task = self._task
+        if self._running:
+            self._running = False
+            self._settle_start(NotConnected())
+            if task is not None:
+                # The only cancel the task ever gets, so its clean-up always runs to the end.
+                task.cancel()
         if task is not None:
-            _cancel(task)
             await asyncio.wait([task])
 
     async def command(self, entity_id: str, command: str, args: Mapping[str, Any] | None = None) -> None:
@@ -212,30 +225,27 @@ class Client:
 
     def _restart(self) -> None:
         """Connect again at once with the present address and key, if the client is running."""
-        previous = self._task
-        if not self._running or previous is None:
+        if not self._running:
             return
-        if self._halted:
-            # Whatever the new run meets is news to the listeners.
-            self._told = None
-            self._halted = False
-        self._task = asyncio.create_task(self._run(previous, self._stops))
-        _cancel(previous)
+        self._wake.set()
+        if self._connection is not None:
+            self._connection.end()
 
-    async def _run(self, previous: asyncio.Task[None] | None, stops: int) -> None:
-        """Hold a connection until stopped, replaced by a newer run, or halted by an error a retry cannot mend.
-
-        ``stops`` is the count of ``stop()`` calls when the run was made.
-        """
+    async def _run(self) -> None:
+        """Hold a connection from start() to stop(): reconnect after a loss, park on an error a retry cannot mend."""
         connection: Connection | None = None
         try:
-            if previous is not None:
-                await asyncio.wait([previous])
             failures = 0
-            while True:
+            while self._running:
+                self._wake.clear()
                 try:
                     url = f"{'ws' if self._tls is None else 'wss'}://{self._host}:{self._port}/api/native/ws"
                     connection = await Connection.open(self._session, url, self._secret, self._tls)
+                    if self._wake.is_set():
+                        # The address or the key changed while it opened.
+                        await connection.close()
+                        connection = None
+                        continue
                     self._connection = connection
                     self.hello = connection.hello
                     self._ready = connection.hello.ready
@@ -257,13 +267,21 @@ class Client:
                     _LOGGER.exception("Connecting again: the client failed on a message from the controller")
                     error = ProtocolError("the client failed on a message from the controller")
                     error.__cause__ = err
+                if not self._running:
+                    # Stopped, though a timeout turned the cancel into an error.
+                    return
+                if self._wake.is_set():
+                    # set_address or set_key ended this attempt: try the new values at once.
+                    if connection is not None:
+                        await self._drop(connection, None, retrying=True)
+                        connection = None
+                    self._told = (None, True)
+                    continue
                 first = self._started is not None
                 retrying = not first and not isinstance(error, _FINAL)
-                self._halted = not first and not retrying
+                halted = self._halted = not first and not retrying
                 if connection is not None:
-                    self._connection = None
-                    self._tell(Disconnected(error=error, retrying=retrying))
-                    await connection.close()
+                    await self._drop(connection, error, retrying=retrying)
                     connection = None
                 elif not first and self._told != (type(error), retrying):
                     self._tell(Disconnected(error=error, retrying=retrying))
@@ -272,19 +290,28 @@ class Client:
                     self._running = False
                     self._settle_start(error)
                     return
-                if not retrying:
-                    return
-                await asyncio.sleep(_delay(error, failures))
-                failures += 1
+                if halted:
+                    await self._wake.wait()
+                    # Woken by start(), set_key or set_address: what comes next is news to the listeners.
+                    self._halted = False
+                    self._told = None
+                else:
+                    with suppress(TimeoutError):
+                        async with asyncio.timeout(_delay(error, failures)):
+                            await self._wake.wait()
+                    failures += 1
         finally:
-            if previous is not None and not previous.done():
-                # Cancelled while waiting for it: whoever waits for this run waits for that one too.
-                await asyncio.wait([previous])
             if connection is not None:
                 if self._connection is connection:
                     self._connection = None
-                    self._tell(Disconnected(error=None, retrying=self._stops == stops))
+                    self._tell(Disconnected(error=None, retrying=False))
                 await connection.close()
+
+    async def _drop(self, connection: Connection, error: BoneIOError | None, *, retrying: bool) -> None:
+        """Tell the loss of ``connection`` once nothing can use it any more, then close it."""
+        self._connection = None
+        self._tell(Disconnected(error=error, retrying=retrying))
+        await connection.close()
 
     def _settle_start(self, error: BoneIOError | None) -> None:
         """End the wait of ``start()``, if it still waits, with ``error`` or with success."""
@@ -360,12 +387,6 @@ class Client:
                 listener(event)
             except Exception:
                 _LOGGER.exception("A listener failed on %s", type(event).__name__)
-
-
-def _cancel(task: asyncio.Task[None]) -> None:
-    """Cancel ``task`` unless it is cancelled already: a second cancel would cut its clean-up short."""
-    if task.cancelling() == 0:
-        task.cancel()
 
 
 def _delay(error: BoneIOError, failures: int) -> float:

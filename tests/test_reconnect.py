@@ -72,6 +72,42 @@ def attempts(monkeypatch: pytest.MonkeyPatch) -> Attempts:
     return attempts
 
 
+class Held:
+    """The client's connections, each live until its close() ends; close() waits for ``release``.
+
+    ``peak`` is the most connections live or being opened at once.
+    """
+
+    def __init__(self) -> None:
+        self.live: set[Connection] = set()
+        self.peak = 0
+        self.closing = asyncio.Event()
+        self.release = asyncio.Event()
+
+
+@pytest.fixture
+def held(monkeypatch: pytest.MonkeyPatch) -> Held:
+    held = Held()
+    original_open, original_close = Connection.open, Connection.close
+
+    async def opened(*args: Any, **kwargs: Any) -> Connection:
+        held.peak = max(held.peak, len(held.live) + 1)
+        connection = await original_open(*args, **kwargs)
+        held.live.add(connection)
+        return connection
+
+    async def closed(self: Connection) -> None:
+        # Stands in for a controller that does not answer the CLOSE frame.
+        held.closing.set()
+        await held.release.wait()
+        await original_close(self)
+        held.live.discard(self)
+
+    monkeypatch.setattr(Connection, "open", opened)
+    monkeypatch.setattr(Connection, "close", closed)
+    return held
+
+
 async def halted(heard: Heard) -> Disconnected:
     """The first ``Disconnected`` that says the client gave up."""
     while True:
@@ -380,24 +416,20 @@ async def test_stop_while_waiting_for_the_snapshot_tells_once(
 
 
 async def test_a_second_stop_waits_for_the_first_and_a_waiting_start_ends(
-    controller: FakeController, client: Client, monkeypatch: pytest.MonkeyPatch
+    controller: FakeController, client: Client, held: Held, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    subscribing, closing, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    original_close = Connection.close
+    subscribing, stopping_again = asyncio.Event(), asyncio.Event()
 
     async def hangs(self: Connection, entities: Any = None) -> Snapshot:
         subscribing.set()
         await asyncio.Event().wait()
         raise AssertionError("never answers")
 
-    async def held(self: Connection) -> None:
-        # Stands in for a controller that does not answer the CLOSE frame.
-        closing.set()
-        await release.wait()
-        await original_close(self)
+    async def stop_again() -> None:
+        stopping_again.set()
+        await client.stop()
 
     monkeypatch.setattr(Connection, "subscribe", hangs)
-    monkeypatch.setattr(Connection, "close", held)
     heard = Heard()
     client.listen(heard)
     tasks = client_side_tasks()
@@ -407,19 +439,20 @@ async def test_a_second_stop_waits_for_the_first_and_a_waiting_start_ends(
 
     first = asyncio.create_task(client.stop())
     async with asyncio.timeout(5):
-        await closing.wait()
-    second = asyncio.create_task(client.stop())
-    for _ in range(2):
-        await asyncio.sleep(0)
+        await held.closing.wait()
+    second = asyncio.create_task(stop_again())
+    async with asyncio.timeout(5):
+        await stopping_again.wait()
 
     with pytest.raises(NotConnected):
         async with asyncio.timeout(5):
             await starting
     assert not first.done() and not second.done()
-    release.set()
+    held.release.set()
     async with asyncio.timeout(5):
         await asyncio.gather(first, second)
     assert client_side_tasks() == tasks
+    assert held.live == set()
     assert told(heard) == [(Connected, None, None), (Disconnected, type(None), False)]
 
 
@@ -457,6 +490,131 @@ async def test_a_start_after_a_stop_leaves_the_earlier_waiting_start_ended(
         (Connected, None, None),
         (SnapshotLoaded, None, None),
     ]
+
+
+async def test_never_two_connections_at_once(
+    controller: FakeController, client: Client, held: Held, heard: Heard
+) -> None:
+    controller.keys[NEW_KEY] = controller.keys[KEY]
+
+    client.set_key("boneio_pat_not_this_one")
+    client.set_key(NEW_KEY)
+    client.set_address("127.0.0.1", controller.port)
+    async with asyncio.timeout(5):
+        await held.closing.wait()
+    held.release.set()
+    await heard.until(SnapshotLoaded)
+
+    assert held.peak == 1
+    assert controller.connections == [KEY, NEW_KEY]
+
+
+async def test_a_stop_right_after_set_key_returns_once_nothing_runs(client: Client, held: Held) -> None:
+    tasks = client_side_tasks()
+    await client.start()
+    live_at_return: list[set[Connection]] = []
+
+    async def change_then_stop() -> None:
+        client.set_key(NEW_KEY)
+        await client.stop()
+
+    stopping = asyncio.create_task(change_then_stop())
+    stopping.add_done_callback(lambda _: live_at_return.append(set(held.live)))
+    async with asyncio.timeout(5):
+        await held.closing.wait()
+    held.release.set()
+    async with asyncio.timeout(5):
+        await stopping
+
+    assert live_at_return == [set()]
+    assert client_side_tasks() == tasks
+    assert not client.connected
+
+
+async def test_stop_start_stop_ends_with_nothing_running(client: Client, held: Held) -> None:
+    tasks = client_side_tasks()
+    await client.start()
+    at_return: list[tuple[bool, set[Connection]]] = []
+
+    first = asyncio.create_task(client.stop())
+    starting = asyncio.create_task(client.start())
+    second = asyncio.create_task(client.stop())
+    second.add_done_callback(lambda _: at_return.append((first.done(), set(held.live))))
+    async with asyncio.timeout(5):
+        await held.closing.wait()
+    held.release.set()
+    async with asyncio.timeout(5):
+        await asyncio.gather(first, second)
+    with pytest.raises(NotConnected):
+        async with asyncio.timeout(5):
+            await starting
+
+    assert at_return == [(True, set())]
+    assert client_side_tasks() == tasks
+    assert held.live == set() and not client.connected
+
+
+async def test_a_stop_as_a_timeout_fires_still_ends_the_client(
+    controller: FakeController, client: Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    subscribing = asyncio.Event()
+    runs: list[asyncio.Task[Any]] = []
+
+    async def swallows(self: Connection, entities: Any = None) -> Snapshot:
+        run = asyncio.current_task()
+        assert run is not None
+        runs.append(run)
+        subscribing.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            # What a timeout whose deadline fired does: the cancel becomes an error.
+            run.uncancel()
+            raise CannotConnect("no snapshot came in time") from None
+        raise AssertionError("never answers")
+
+    monkeypatch.setattr(Connection, "subscribe", swallows)
+    tasks = client_side_tasks()
+    starting = asyncio.create_task(client.start())
+    async with asyncio.timeout(5):
+        await subscribing.wait()
+
+    runs[0].cancel()
+    async with asyncio.timeout(5):
+        await client.stop()
+
+    with pytest.raises(NotConnected):
+        async with asyncio.timeout(5):
+            await starting
+    assert client_side_tasks() == tasks
+    assert not client.connected
+    async with asyncio.timeout(5):
+        await controller.idle.wait()
+
+
+async def test_a_start_cancelled_after_the_snapshot_leaves_the_client_stopped(
+    controller: FakeController, client: Client
+) -> None:
+    starting: list[asyncio.Task[None]] = []
+
+    def cancel_the_start(event: Message) -> None:
+        if isinstance(event, SnapshotLoaded):
+            # Runs before start() wakes to the snapshot it already got.
+            asyncio.get_running_loop().call_soon(starting[0].cancel)
+
+    client.listen(cancel_the_start)
+    tasks = client_side_tasks()
+    starting.append(asyncio.create_task(client.start()))
+
+    with pytest.raises(asyncio.CancelledError):
+        async with asyncio.timeout(5):
+            await starting[0]
+    assert client_side_tasks() == tasks
+    assert not client.connected
+    async with asyncio.timeout(5):
+        await controller.idle.wait()
+    await client.start()
+    assert client.connected
 
 
 async def test_two_starts_at_once_open_one_connection(controller: FakeController, client: Client) -> None:

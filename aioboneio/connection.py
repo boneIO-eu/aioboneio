@@ -161,6 +161,10 @@ class Connection:
             raise message
         return message
 
+    def end(self) -> None:
+        """End the connection now for everyone waiting on it with ``NotConnected``; ``close()`` closes the socket."""
+        self._end(NotConnected())
+
     async def close(self) -> None:
         """Close the socket and end the reader; safe to call again and after the controller closed."""
         self._reader.cancel()
