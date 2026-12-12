@@ -1,0 +1,496 @@
+import asyncio
+from collections.abc import AsyncIterator, Callable
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import aiohttp
+import pytest
+from conftest import Authority, MakeLeaf, ServerContext
+from fake import KEY, FakeController
+
+from aioboneio import (
+    AreasChanged,
+    CannotConnect,
+    Client,
+    Connected,
+    Connection,
+    ControllerReady,
+    DeviceUpdated,
+    Disconnected,
+    EntityAdded,
+    EntityRemoved,
+    EntityUpdated,
+    EventFired,
+    InvalidAuth,
+    Key,
+    Message,
+    NotConnected,
+    Snapshot,
+    SnapshotLoaded,
+    StateChanged,
+    pinned_context,
+)
+
+COVER = "boneio_blk_test01_coverc2"
+LAMP = "boneio_blk_test01_can_outputcan_s1_led1"
+OUT1 = "boneio_blk_test01_outputout1"
+
+
+class Heard:
+    """A listener that keeps every event and lets a test wait for the next one."""
+
+    def __init__(self) -> None:
+        self.events: list[Message] = []
+        self._queue: asyncio.Queue[Message] = asyncio.Queue()
+
+    def __call__(self, event: Message) -> None:
+        self.events.append(event)
+        self._queue.put_nowait(event)
+
+    async def next(self) -> Message:
+        async with asyncio.timeout(5):
+            return await self._queue.get()
+
+    async def until(self, kind: type[Message]) -> Message:
+        while not isinstance(event := await self.next(), kind):
+            pass
+        return event
+
+
+def make_client(controller: FakeController, session: aiohttp.ClientSession, **options: Any) -> Client:
+    return Client(session, "127.0.0.1", KEY, tls=None, port=controller.port, **options)
+
+
+@pytest.fixture
+async def client(controller: FakeController, session: aiohttp.ClientSession) -> AsyncIterator[Client]:
+    client = make_client(controller, session)
+    yield client
+    await client.stop()
+
+
+@pytest.fixture
+async def heard(client: Client) -> Heard:
+    """A listener of ``client``, which is started with it; the start's two events are taken already."""
+    heard = Heard()
+    client.listen(heard)
+    await client.start()
+    assert [type(await heard.next()) for _ in range(2)] == [Connected, SnapshotLoaded]
+    heard.events.clear()
+    return heard
+
+
+async def test_start_loads_the_snapshot(client: Client) -> None:
+    heard = Heard()
+    client.listen(heard)
+
+    await client.start()
+
+    assert client.hello is not None
+    assert client.hello.serial == "blk_test01"
+    assert (len(client.areas), len(client.devices), len(client.entities)) == (1, 4, 2)
+    assert client.entities[COVER].state == {"state": "open", "position": 40, "tilt": 70}
+    assert [type(event) for event in heard.events] == [Connected, SnapshotLoaded]
+    assert heard.events[0] == Connected(hello=client.hello)
+    assert client.connected and client.ready
+    with pytest.raises(TypeError):
+        client.entities[COVER] = client.entities[LAMP]  # type: ignore[index]
+
+
+def client_side_tasks() -> int:
+    """The running tasks but those of the fake controller's HTTP server."""
+    return sum(
+        not getattr(task.get_coro(), "__qualname__", "").startswith("RequestHandler.") for task in asyncio.all_tasks()
+    )
+
+
+async def test_a_failed_start_leaves_nothing_running(controller: FakeController, client: Client) -> None:
+    controller.refuse = (401, "api_key_invalid", {})
+    heard = Heard()
+    client.listen(heard)
+    tasks = client_side_tasks()
+
+    with pytest.raises(InvalidAuth):
+        await client.start()
+
+    assert client.connected is False
+    assert client_side_tasks() == tasks
+    assert heard.events == []
+
+
+async def test_a_start_that_fails_after_hello_tells_disconnected(
+    controller: FakeController, client: Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    refused = CannotConnect("no snapshot came in time")
+
+    async def no_snapshot(self: Connection, entities: Any = None) -> Snapshot:
+        raise refused
+
+    monkeypatch.setattr(Connection, "subscribe", no_snapshot)
+    heard = Heard()
+    client.listen(heard)
+    tasks = client_side_tasks()
+
+    with pytest.raises(CannotConnect):
+        await client.start()
+
+    assert heard.events[1:] == [Disconnected(error=refused, retrying=False)]
+    assert client.connected is False
+    assert client_side_tasks() == tasks
+    async with asyncio.timeout(5):
+        await controller.idle.wait()
+
+
+async def test_it_goes_over_wss_with_the_secret_of_a_key(
+    controller: FakeController,
+    session: aiohttp.ClientSession,
+    ca: Authority,
+    make_leaf: MakeLeaf,
+    server_context: ServerContext,
+) -> None:
+    await controller.stop()
+    await controller.start(port=controller.port, tls=server_context(make_leaf(ca.cert, ca.key)))
+    now = datetime.now(UTC)
+    key = Key(id="5e0c19a7", secret=KEY, created_at=now, expires_at=now + timedelta(days=365))
+    client = Client(session, "127.0.0.1", key, tls=pinned_context(ca.der), port=controller.port)
+
+    await client.start()
+    await client.stop()
+
+    assert controller.connections == [KEY]
+
+
+def picture(client: Client) -> dict[str, Any]:
+    return {"areas": dict(client.areas), "devices": dict(client.devices), "entities": dict(client.entities)}
+
+
+async def test_each_message_changes_the_picture_state(
+    controller: FakeController, client: Client, heard: Heard, examples: dict[str, dict[str, Any]]
+) -> None:
+    before = client.entities[COVER]
+
+    await controller.send(examples["state"])
+
+    assert await heard.next() == StateChanged(entity=client.entities[COVER])
+    after = client.entities[COVER]
+    assert after.state is not None
+    assert after.state["position"] == 35
+    assert after.available is True
+    assert (after.name, after.commands) == (before.name, before.commands)
+
+
+async def test_each_message_changes_the_picture_event(
+    controller: FakeController, client: Client, heard: Heard, examples: dict[str, dict[str, Any]]
+) -> None:
+    before = picture(client)
+    without_attributes = {name: value for name, value in examples["event"].items() if name != "attributes"}
+
+    await controller.send(examples["event"])
+    await controller.send(without_attributes)
+
+    assert await heard.next() == EventFired(
+        entity_id="boneio_blk_test01_inputin1", event_type="long", attributes={"duration": 1.2}
+    )
+    assert await heard.next() == EventFired(entity_id="boneio_blk_test01_inputin1", event_type="long", attributes={})
+    assert picture(client) == before
+
+
+async def test_each_message_changes_the_picture_entity_added(
+    controller: FakeController, client: Client, heard: Heard, examples: dict[str, dict[str, Any]]
+) -> None:
+    await controller.send(examples["entity_added"])
+
+    event = await heard.next()
+    entity = client.entities[OUT1]
+    assert event == EntityAdded(entity=entity)
+    assert (entity.name, entity.platform, entity.state, entity.available) == ("Out 1", "switch", None, True)
+
+
+async def test_each_message_changes_the_picture_entity_updated(
+    controller: FakeController, client: Client, heard: Heard, examples: dict[str, dict[str, Any]]
+) -> None:
+    await controller.send(examples["entity_added"])
+    await controller.send({"type": "state", "entity": OUT1, "state": {"on": True}, "available": False})
+    await controller.send(examples["entity_updated"])
+
+    event = await heard.until(EntityUpdated)
+    entity = client.entities[OUT1]
+    assert event == EntityUpdated(entity=entity)
+    assert (entity.name, entity.area) == ("Hall light", "salon")
+    assert (entity.state, entity.available) == ({"on": True}, False)
+
+
+async def test_each_message_changes_the_picture_entity_updated_for_an_unknown_one(
+    controller: FakeController, client: Client, heard: Heard, examples: dict[str, dict[str, Any]]
+) -> None:
+    await controller.send(examples["entity_updated"])
+
+    event = await heard.next()
+    entity = client.entities[OUT1]
+    assert event == EntityUpdated(entity=entity)
+    assert (entity.name, entity.state, entity.available) == ("Hall light", None, True)
+
+
+async def test_each_message_changes_the_picture_entity_removed(
+    controller: FakeController, client: Client, heard: Heard, examples: dict[str, dict[str, Any]]
+) -> None:
+    await controller.send(examples["entity_added"])
+    await controller.send(examples["entity_removed"])
+
+    assert await heard.until(EntityRemoved) == EntityRemoved(entity_id=OUT1)
+    assert OUT1 not in client.entities
+    assert len(client.entities) == 2
+
+
+async def test_each_message_changes_the_picture_device_updated(
+    controller: FakeController, client: Client, heard: Heard, examples: dict[str, dict[str, Any]]
+) -> None:
+    lamp = {**examples["snapshot"]["devices"][3], "name": "Reading lamp"}
+
+    await controller.send(examples["device_updated"])
+    await controller.send({"type": "device_updated", "device": lamp})
+
+    added, replaced = await heard.next(), await heard.next()
+    assert added == DeviceUpdated(device=client.devices["blk_test01_output_out1"])
+    assert client.devices["blk_test01_output_out1"].name == "Hall light"
+    assert replaced == DeviceUpdated(device=client.devices["blk_test01_can_s1_led1"])
+    assert client.devices["blk_test01_can_s1_led1"].name == "Reading lamp"
+    assert len(client.devices) == 5
+
+
+async def test_each_message_changes_the_picture_areas(
+    controller: FakeController, client: Client, heard: Heard, examples: dict[str, dict[str, Any]]
+) -> None:
+    await controller.send({"type": "areas", "areas": [{"id": "kuchnia", "name": "Kitchen"}]})
+    await controller.send(examples["areas"])
+
+    await heard.next()
+    event = await heard.next()
+    assert isinstance(event, AreasChanged)
+    assert [(area.id, area.name) for area in event.areas] == [("salon", "Living room")]
+    assert list(client.areas) == ["salon"]
+    assert client.areas["salon"].name == "Living room"
+
+
+async def test_ready_arriving_later(
+    controller: FakeController, client: Client, examples: dict[str, dict[str, Any]]
+) -> None:
+    controller.hello = {**controller.hello, "ready": False}
+    heard = Heard()
+    client.listen(heard)
+    await client.start()
+    assert client.connected is True
+    assert client.ready is False
+
+    await controller.send(examples["ready"])
+
+    assert await heard.until(ControllerReady) == ControllerReady()
+    assert client.ready is True
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        {"type": "state", "entity": "boneio_blk_test01_unknown", "state": {"on": True}, "available": True},
+        {"type": "entity_removed", "entity": "boneio_blk_test01_unknown"},
+        {"type": "from_the_future", "entity": COVER},
+        {"type": "state", "state": {"position": 1}, "available": True},
+        {"type": "state", "entity": [COVER], "state": {"position": 1}, "available": True},
+        {"type": "state", "entity": COVER, "state": "open", "available": True},
+        {"type": "state", "entity": COVER, "state": {"position": 1}, "available": "yes"},
+        {"type": "event", "entity": COVER, "event_type": "long", "attributes": [1]},
+        {"type": "entity_added", "entity": {"id": OUT1}},
+        {"type": "device_updated", "device": None},
+        {"type": "areas", "areas": None},
+        {"type": "areas", "areas": [{"id": "salon"}]},
+        {"type": ["state"]},
+    ],
+)
+async def test_messages_out_of_place_are_passed_over(
+    controller: FakeController,
+    client: Client,
+    heard: Heard,
+    examples: dict[str, dict[str, Any]],
+    message: dict[str, Any],
+) -> None:
+    before = picture(client)
+
+    await controller.send(message)
+    await controller.send(examples["state"])
+
+    assert isinstance(await heard.next(), StateChanged)
+    assert heard.events == [StateChanged(entity=client.entities[COVER])]
+    assert picture(client) == {**before, "entities": {**before["entities"], COVER: client.entities[COVER]}}
+
+
+async def test_a_listener_that_raises_stops_nothing(
+    controller: FakeController, client: Client, examples: dict[str, dict[str, Any]], caplog: pytest.LogCaptureFixture
+) -> None:
+    def broken(event: Message) -> None:
+        raise RuntimeError("a broken listener")
+
+    client.listen(broken)
+    heard = Heard()
+    client.listen(heard)
+    await client.start()
+
+    await controller.send(examples["state"])
+    await controller.send(examples["ready"])
+
+    assert [type(await heard.next()) for _ in range(4)] == [Connected, SnapshotLoaded, StateChanged, ControllerReady]
+    failures = [record for record in caplog.records if record.levelname == "ERROR"]
+    assert len(failures) == 4
+    assert all(record.exc_info is not None for record in failures)
+
+
+async def test_a_listener_can_leave(
+    controller: FakeController, client: Client, heard: Heard, examples: dict[str, dict[str, Any]]
+) -> None:
+    gone = Heard()
+    leave = client.listen(gone)
+
+    await controller.send(examples["ready"])
+    await heard.next()
+    leave()
+    await controller.send(examples["state"])
+    await heard.next()
+
+    assert gone.events == [ControllerReady()]
+
+
+async def test_a_listener_added_by_a_listener_hears_from_the_next_message(
+    controller: FakeController, client: Client, heard: Heard, examples: dict[str, dict[str, Any]]
+) -> None:
+    late = Heard()
+    leave: list[Callable[[], None]] = []
+
+    def adds(event: Message) -> None:
+        if not leave:
+            leave.append(client.listen(late))
+
+    client.listen(adds)
+    await controller.send(examples["ready"])
+    await controller.send(examples["state"])
+    await heard.next()
+    await heard.next()
+
+    assert late.events == [StateChanged(entity=client.entities[COVER])]
+
+
+async def test_the_filter_goes_into_subscribe(controller: FakeController, session: aiohttp.ClientSession) -> None:
+    client = make_client(controller, session, entities=["a"])
+
+    await client.start()
+    await client.stop()
+
+    assert controller.received == [{"type": "subscribe", "version": 1, "entities": ["a"]}]
+
+
+async def test_without_a_filter_subscribe_asks_for_everything(controller: FakeController, client: Client) -> None:
+    await client.start()
+
+    assert controller.received == [{"type": "subscribe", "version": 1}]
+
+
+async def test_commands_go_through_the_open_connection(
+    controller: FakeController, client: Client, labelled: dict[str, dict[str, Any]]
+) -> None:
+    await client.start()
+
+    await client.command(COVER, "set_tilt", {"tilt": 70})
+    await client.set_area("blk_test01_output_out1", "Kitchen")
+    await client.rename_area("Salon", "Living room")
+    key = await client.rotate_key()
+
+    assert [message["type"] for message in controller.received] == [
+        "subscribe",
+        "command",
+        "set_area",
+        "rename_area",
+        "rotate_key",
+    ]
+    assert controller.received[1]["args"] == {"tilt": 70}
+    assert key.secret == labelled["rotate_key-result"]["key"]["secret"]
+
+
+async def test_a_command_without_a_connection_is_not_connected(controller: FakeController, client: Client) -> None:
+    async def every_request() -> None:
+        for request in (
+            client.command(COVER, "open"),
+            client.set_area("blk_test01_output_out1", None),
+            client.rename_area("Salon", "Living room"),
+            client.rotate_key(),
+        ):
+            with pytest.raises(NotConnected):
+                await request
+
+    await every_request()
+    await client.start()
+    await client.stop()
+    await every_request()
+    assert controller.received == [{"type": "subscribe", "version": 1}]
+
+
+async def test_stop_tells_disconnected_once_and_start_works_again(
+    controller: FakeController, client: Client, heard: Heard
+) -> None:
+    await client.stop()
+    await client.stop()
+
+    assert heard.events == [Disconnected(error=None, retrying=False)]
+    assert (client.connected, client.ready) == (False, False)
+
+    await client.start()
+
+    assert [type(event) for event in heard.events[1:]] == [Connected, SnapshotLoaded]
+    assert client.connected and len(client.entities) == 2
+    assert len(controller.connections) == 2
+    with pytest.raises(RuntimeError):
+        await client.start()
+
+
+async def test_a_dropped_connection_is_told_once(controller: FakeController, client: Client, heard: Heard) -> None:
+    await controller.close(4001)
+
+    event = await heard.next()
+    assert isinstance(event, Disconnected)
+    assert isinstance(event.error, InvalidAuth)
+    assert event.retrying is False
+    assert (client.connected, client.ready) == (False, False)
+    with pytest.raises(NotConnected):
+        await client.command(COVER, "open")
+
+    await client.stop()
+
+    assert len(heard.events) == 1
+    assert len(client.entities) == 2
+
+
+async def test_two_clients_share_nothing(
+    controller: FakeController, session: aiohttp.ClientSession, examples: dict[str, dict[str, Any]]
+) -> None:
+    other = FakeController()
+    other.hello = {**other.hello, "serial": "blk_other02"}
+    await other.start()
+    first, second = make_client(controller, session), make_client(other, session)
+    heard_first, heard_second = Heard(), Heard()
+    first.listen(heard_first)
+    second.listen(heard_second)
+    try:
+        await first.start()
+        await second.start()
+        assert first.hello is not None and second.hello is not None
+        assert (first.hello.serial, second.hello.serial) == ("blk_test01", "blk_other02")
+
+        await controller.send(examples["state"])
+        await heard_first.until(StateChanged)
+        await other.send(examples["ready"])
+        await heard_second.until(ControllerReady)
+
+        assert first.entities[COVER].state == {"state": "closing", "position": 35, "tilt": 70}
+        assert second.entities[COVER].state == {"state": "open", "position": 40, "tilt": 70}
+        assert [type(event) for event in heard_second.events] == [Connected, SnapshotLoaded, ControllerReady]
+        assert [type(event) for event in heard_first.events] == [Connected, SnapshotLoaded, StateChanged]
+    finally:
+        await first.stop()
+        await second.stop()
+        await other.stop()

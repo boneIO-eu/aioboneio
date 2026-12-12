@@ -1,5 +1,6 @@
 """Asyncio client for the native API of boneIO Black controllers."""
 
+from .client import Client
 from .connection import PROTOCOL_VERSION, Connection
 from .errors import (
     BoneIOError,
@@ -63,6 +64,7 @@ __all__ = [
     "BoneIOError",
     "CannotConnect",
     "CertificateError",
+    "Client",
     "ClimateState",
     "CommandError",
     "Connected",
