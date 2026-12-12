@@ -102,9 +102,11 @@ class Client:
 
     With ``on_new_key``, a ``Key`` near its end is renewed on the open connection:
     the new key goes to ``on_new_key`` first and is used once that returned, even
-    if the key was changed or the client stopped while it ran (a stopped client
-    keeps it for its next ``start()``). A renewal that finds the key changed or the
-    client stopped before ``on_new_key`` is called is given up. One renewal runs at
+    if the key was changed while it ran. A ``stop()`` while it still awaits cancels
+    it and the old key stays; if it returned before that cancellation reached it,
+    the stopped client keeps the new key for its next ``start()``. A renewal that
+    finds the key changed or the client stopped before ``on_new_key`` is called is
+    given up. One renewal runs at
     a time, and none after ``stop()`` returned. ``on_new_key`` must store the key
     and return, or leave its store untouched and raise; it must not call ``stop()``,
     which cancels the renewal it runs in, and must let cancellation through.

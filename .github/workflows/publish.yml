@@ -44,6 +44,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+      - name: The tag names the version
+        run: |
+          version=$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' aioboneio/__init__.py)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "the tag $GITHUB_REF_NAME is not v$version"
+            exit 1
+          fi
       - run: pip install build twine
       - run: python -m build
       - run: twine check dist/*

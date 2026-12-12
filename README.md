@@ -16,7 +16,7 @@ It is built on aiohttp and has no other runtime dependency.
   ```
 
 - The controller reached over its own HTTPS port, 8443 unless its owner changed it, by its IP address or `.local` name.
-  A host that is an IPv6 literal is written with brackets, `"[2001:db8::50]"`, everywhere the library takes a host.
+  A host that is an IPv6 literal may be written with or without brackets, `"[2001:db8::50]"` or `"2001:db8::50"`.
 
 ```sh
 pip install aioboneio
@@ -25,7 +25,8 @@ pip install aioboneio
 ## Pairing
 
 Pairing makes the library trust the controller's certificate, then makes a key with an administrator's user name and
-password. Nothing is sent to the controller before its certificate has been checked.
+password. No password and no key is sent to the controller before its certificate has been checked; `create_key` and
+`exchange_key` send only to the address the offer was checked at, `offer.host` and `offer.port`.
 
 ```python
 import getpass
@@ -50,10 +51,16 @@ cannot make that comparison for them: show the code, and ask for the password on
 same. With `trust == "hostname"` the controller serves a certificate its owner installed, it is checked against the
 system's authorities, and there is no code.
 
-Keep `offer.ca` (the authority's DER, `None` with `hostname` trust) and the key. `key.secret` is given this once;
-the controller keeps no copy it could show again. To use a key someone pasted instead of a password,
+Keep `offer.ca` (the authority's DER, `None` with `hostname` trust) and the key: `key.to_dict()` gives what
+`Key.from_dict()` reads back, the secret included (see Keeping the key). `key.secret` is given this once; the
+controller keeps no copy it could show again. To use a key someone pasted instead of a password,
 `exchange_key(session, offer, pasted)` checks it by connecting with `offer.tls` and returns the controller's
 `Hello` and a renewed key to keep in its place.
+
+When pairing again while the application still holds an authority, compare `offer.ca` with the one it holds. When
+they differ, show the person both codes, the old one (`comparison_code(stored)`) and the new one (`offer.code`), and go
+on only once they said the new one is the panel's: the controller made a new authority, or something else answers at
+its address.
 
 ## Connecting
 
@@ -86,7 +93,8 @@ async def run(host: str, ca: bytes, key: Key) -> None:
 
 `tls` is `pinned_context(offer.ca)` with `pinned` trust, and `ssl.create_default_context()` with `hostname` trust, built
 off the event loop since it reads files (right after pairing, `offer.tls` is either). `tls=None` makes the client
-speak plain `ws://`: that is for a test server on the loopback only, never for a controller.
+speak plain `ws://`, for a test server on the loopback only: for any other host the client raises `ValueError`. Pass
+`entity_ids` to have the controller stream only those entities; `client.entities` is the picture either way.
 
 `client.areas`, `client.devices` and `client.entities` are live read-only views: keep them, they stay current.
 `client.hello` says who the controller is. `Entity.commands` lists what an entity obeys, and the protocol document
@@ -110,27 +118,31 @@ messages are:
 `start()` raises when its first connection fails, and leaves the client stopped. After that the client connects
 again by itself. `Disconnected(retrying=True)` means it is reconnecting, and `areas`, `devices` and `entities` are
 kept meanwhile; the next snapshot replaces them. `Disconnected(retrying=False)` with an error means it has stopped
-trying, and what to do depends on the error (the table below): pair again for `InvalidAuth` and `CertificateError`,
-upgrade for `UnsupportedVersion`. Then `set_key()`, `set_address()` or `start()` bring it back.
+trying, and what to do depends on the error (the table below): pair again for `InvalidAuth`, upgrade for
+`UnsupportedVersion`. Then `set_key()`, `set_address()` or `start()` bring it back.
 
 ## Errors
 
-Every error is a `BoneIOError`, and none ever carries a password, a token or a key's secret.
+Every error a controller or the network can cause is a `BoneIOError`, and none ever carries a password, a token or a
+key's secret. Wrong arguments are `ValueError`: a host or port that is not one, or `tls=None` for a controller.
 
-| Error | Means | What to do |
-|---|---|---|
-| `CannotConnect` | the controller could not be reached, or did not answer in time | try again later |
-| `RateLimited` | too many attempts; `retry_after` is the wait in seconds, when given | wait, then try again |
-| `NotReady` | the controller has no certificate authority yet, just after its first start | ask again in a minute |
-| `NotEnabled` | the native API is turned off | turn on `native_api` and restart the controller |
-| `Forbidden` | the controller refused; `code` is its reason, when it gave one | show the code; for `https_required` use the HTTPS port |
-| `InvalidAuth` | the key, or the user name or password, was refused | pair again, or ask for the password again |
-| `CertificateError` | the certificate no longer checks: the controller made a new authority, or it is not the controller | send nothing; pair again, showing the old code (`comparison_code(ca)`) and the new one |
-| `PairingError` | the pairing answer cannot be trusted | stop; do not trust this controller |
-| `UnsupportedVersion` | the controller does not serve this client's protocol version | upgrade this library or the controller |
-| `ProtocolError` | the controller sent something that cannot be read | try again; a started client does so by itself |
-| `CommandError` | the controller refused a request; `code` says why, such as `unknown_entity` | show the code |
-| `NotConnected` | there is no open connection for the request | wait for `SnapshotLoaded`, then send again |
+A started client tells a lost connection as `Disconnected(error, retrying)`. The last column says whether it then
+tries again by itself or stops; a dash marks an error only pairing or a request raises.
+
+| Error | Means | What to do | A started client |
+|---|---|---|---|
+| `CannotConnect` | the controller could not be reached, or did not answer in time | try again later | retries |
+| `RateLimited` | too many attempts; `retry_after` is the wait in seconds, when given | wait, then try again | retries after `retry_after`, an hour at most |
+| `NotReady` | the controller has no certificate authority yet, just after its first start | ask again in a minute | — |
+| `NotEnabled` | the native API is turned off | turn on `native_api` and restart the controller | — |
+| `Forbidden` | the controller refused; `code` is its reason, when it gave one | show the code; in pairing, `https_required` means use the HTTPS port | retries now and then: the native API was turned off on the controller |
+| `InvalidAuth` | the key, or the user name or password, was refused | pair again, or ask for the password again | stops |
+| `CertificateError` | the certificate does not check: the controller's clock is not set yet after a power cut, it made a new authority, or it is not the controller | send nothing; if it lasts, pair again and compare the old code (`comparison_code(ca)`) with the new one | retries now and then, sending no key |
+| `PairingError` | the pairing answer cannot be trusted | stop; do not trust this controller | — |
+| `UnsupportedVersion` | the controller does not serve this client's protocol version | upgrade this library or the controller | stops |
+| `ProtocolError` | the controller sent something that cannot be read | try again | retries |
+| `CommandError` | the controller refused a request; `code` says why, such as `unknown_entity` | show the code | — |
+| `NotConnected` | there is no open connection for the request, or the connection closed | wait for `SnapshotLoaded`, then send again | retries |
 
 ## Keeping the key
 
@@ -140,9 +152,14 @@ a day. The order is: the client asks for a new key, awaits `on_new_key(key)`, an
 call returned normally. If it raises, the old key stays in use and the client tries again at the next check. The old
 key keeps working until the new one is first used.
 
-`on_new_key` must store the key durably before it returns: once the client connects with the new key, the old one is
-refused. It must not call `client.stop()` itself, since `stop()` waits for the renewal that is waiting for
-`on_new_key`; schedule the stop instead. And it must let cancellation through.
+`on_new_key` must store the key durably and return, or leave its store untouched and raise: once the client connects
+with the new key, the old one is refused. Once it returned, the client uses the new key even if `set_key()` was called
+while it ran. A `stop()` while it still awaits cancels it, so `CancelledError` is raised inside the callback and the
+old key stays; if it returned before that cancellation reached it, the stopped client keeps the new key for its next
+`start()`. It must not call `client.stop()` itself, since that cancels the renewal running `on_new_key`; schedule the
+stop instead. And it must let cancellation through.
+
+`key.to_dict()` holds the secret: keep it where the key itself would be kept, as below.
 
 ```python
 import asyncio
@@ -156,11 +173,9 @@ KEY_FILE = Path("boneio-key.json")
 
 
 def write_key(key: Key) -> None:
-    data = {"id": key.id, "secret": key.secret}
-    data |= {"created_at": key.created_at.isoformat(), "expires_at": key.expires_at.isoformat()}
     temporary = KEY_FILE.with_suffix(".tmp")
     with open(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as file:
-        json.dump(data, file)
+        json.dump(key.to_dict(), file)
         file.flush()
         os.fsync(file.fileno())
     os.replace(temporary, KEY_FILE)

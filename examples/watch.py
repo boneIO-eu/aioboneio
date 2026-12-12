@@ -18,11 +18,22 @@ import ssl
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
+from typing import NoReturn
 from urllib.parse import urlsplit
 
 import aiohttp
 
-from aioboneio import BoneIOError, Client, EntityAdded, EntityUpdated, Message, StateChanged, authority, pinned_context
+from aioboneio import (
+    BoneIOError,
+    Client,
+    EntityAdded,
+    EntityUpdated,
+    Message,
+    PairingError,
+    StateChanged,
+    authority,
+    pinned_context,
+)
 
 
 def describe(event: Message) -> str:
@@ -43,12 +54,18 @@ def printer(client: Client, host: str) -> Callable[[Message], None]:
     return show
 
 
-async def watch(controllers: list[tuple[str, str, int, str, ssl.SSLContext | None]]) -> None:
+async def watch(
+    controllers: list[tuple[str, str, int, str, ssl.SSLContext | None]], refuse: Callable[[str], NoReturn]
+) -> None:
+    """Watch every controller; ``refuse`` ends the program for an address the client does not take."""
     async with aiohttp.ClientSession() as session:
         clients: list[Client] = []
         try:
             for url, host, port, key, tls in controllers:
-                client = Client(session, host, key, tls=tls, port=port)
+                try:
+                    client = Client(session, host, key, tls=tls, port=port)
+                except ValueError as err:
+                    refuse(f"{url}: {err}")
                 client.listen(printer(client, host))
                 clients.append(client)
                 try:
@@ -78,22 +95,30 @@ def main() -> None:
         if len(given) not in (2, 3):
             parser.error("--controller takes URL KEY_VARIABLE [CA_FILE]")
         url, variable, ca_file = given[0], given[1], given[2] if len(given) == 3 else None
-        address = urlsplit(url)
-        if address.scheme not in ("ws", "wss") or address.hostname is None or address.port is None:
+        try:
+            address = urlsplit(url)
+            scheme, host, port = address.scheme, address.hostname, address.port
+        except ValueError:
+            scheme, host, port = "", None, None
+        if scheme not in ("ws", "wss") or host is None or port is None:
             parser.error(f"{url}: give ws://HOST:PORT or wss://HOST:PORT")
         key = os.environ.get(variable)
         if not key:
-            parser.error(f"{url}: the environment variable {variable} holds no key")
+            # Not the name itself: it may be the key, put there by mistake.
+            parser.error(f"{url}: give the name of an environment variable that holds the key, not the key")
         tls = None
-        if address.scheme == "wss":
+        if scheme == "wss":
             if ca_file is None:
                 parser.error(f"{url}: wss:// needs the controller's authority file; examples/pair.py writes one")
-            tls = pinned_context(authority(Path(ca_file).read_text()))
-        controllers.append((url, address.hostname, address.port, key, tls))
+            try:
+                tls = pinned_context(authority(Path(ca_file).read_text()))
+            except (OSError, ValueError, PairingError) as err:
+                parser.error(f"{ca_file}: not an authority file examples/pair.py wrote ({err})")
+        controllers.append((url, host, port, key, tls))
 
     logging.basicConfig()
     with suppress(KeyboardInterrupt):
-        asyncio.run(watch(controllers))
+        asyncio.run(watch(controllers, parser.error))
 
 
 if __name__ == "__main__":

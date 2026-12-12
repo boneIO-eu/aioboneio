@@ -447,3 +447,16 @@ async def test_secrets_stay_out_of_logs_and_errors(
     for text in texts:
         for secret in secrets:
             assert secret not in text
+
+
+async def test_a_controller_that_falls_back_to_hostname_trust_gets_no_password(
+    controller: FakeController, session: aiohttp.ClientSession
+) -> None:
+    # Still serving a certificate from its own authority, which the system does not trust.
+    controller.pairing = {"trust": "hostname", "ca": None, "code": None}
+
+    with pytest.raises(CertificateError):
+        await make_key(session, controller)
+
+    assert controller.logins == 0
+    assert controller.key_requests == []
