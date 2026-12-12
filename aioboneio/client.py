@@ -9,6 +9,7 @@ import ssl
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from types import MappingProxyType
 from typing import Any
 
@@ -18,6 +19,7 @@ from .connection import Connection
 from .errors import (
     BoneIOError,
     CertificateError,
+    CommandError,
     Forbidden,
     InvalidAuth,
     NotConnected,
@@ -55,6 +57,14 @@ _LOGGER = logging.getLogger(__name__)
 BACKOFF_SECONDS = (1, 2, 4, 8, 16, 32, 60)
 # Errors a new attempt with the same address and key cannot mend.
 _FINAL = (InvalidAuth, CertificateError, UnsupportedVersion)
+# A key is renewed once less than this, or a third of its lifetime if that is shorter, is left.
+ROTATE_BEFORE = timedelta(days=30)
+# Seconds between checks of the key while a connection stays open; one also follows every snapshot.
+ROTATE_CHECK_SECONDS = 86400.0
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
 
 
 class Client:
@@ -69,6 +79,11 @@ class Client:
     error a retry cannot mend halts it. Every loss is told once; a failed attempt
     is told only when its error class or ``retrying`` differs from what was told
     last. The picture stays as it was until the next snapshot replaces it.
+
+    With ``on_new_key``, a ``Key`` near its end is renewed on the open connection:
+    the new key goes to ``on_new_key`` first and is used only once that returned,
+    unless the key was changed or the client stopped meanwhile. One renewal runs at
+    a time, and none after ``stop()`` returned.
     """
 
     def __init__(
@@ -98,6 +113,10 @@ class Client:
         self._started: asyncio.Future[None] | None = None
         # The error class and ``retrying`` of the last Disconnected told since the last Connected.
         self._told: tuple[type[BoneIOError] | None, bool] | None = None
+        # The renewal of the key under way, if any; only the run starts it, and it ends it before the run ends.
+        self._renewal: asyncio.Task[None] | None = None
+        # How many times set_key was called; a renewal that sees it change was overtaken.
+        self._key_changes = 0
         self._host, self._port = host, port
         self.set_key(key)
         self._on_new_key = on_new_key
@@ -156,6 +175,7 @@ class Client:
         # A bare secret has no dates, so only a Key is ever renewed on its own.
         self._secret = key.secret if isinstance(key, Key) else key
         self._key = key if isinstance(key, Key) else None
+        self._key_changes += 1
         self._restart()
 
     async def start(self) -> None:
@@ -255,11 +275,17 @@ class Client:
                     _refill(self._areas, {area.id: area for area in snapshot.areas})
                     _refill(self._devices, {device.id: device for device in snapshot.devices})
                     _refill(self._entities, {entity.id: entity for entity in snapshot.entities})
+                    # Before SnapshotLoaded is told, so a renewal goes out ahead of what a listener sends then.
+                    self._renew_if_due(connection)
                     self._tell(SnapshotLoaded())
                     failures = 0
                     self._settle_start(None)
                     while True:
-                        self._apply(await connection.receive())
+                        with suppress(TimeoutError):
+                            async with asyncio.timeout(ROTATE_CHECK_SECONDS):
+                                while True:
+                                    self._apply(await connection.receive())
+                        self._renew_if_due(connection)
                 except BoneIOError as err:
                     error = err
                 except Exception as err:
@@ -301,11 +327,46 @@ class Client:
                             await self._wake.wait()
                     failures += 1
         finally:
+            if self._renewal is not None:
+                self._renewal.cancel()
+                await asyncio.wait([self._renewal])
             if connection is not None:
                 if self._connection is connection:
                     self._connection = None
                     self._tell(Disconnected(error=None, retrying=False))
                 await connection.close()
+
+    def _renew_if_due(self, connection: Connection) -> None:
+        """Start renewing the key on ``connection`` if it ends soon, it can be stored, and no renewal is under way."""
+        key, on_new_key = self._key, self._on_new_key
+        if key is None or on_new_key is None or (self._renewal is not None and not self._renewal.done()):
+            return
+        lifetime = key.expires_at - key.created_at
+        if lifetime <= timedelta(0) or key.expires_at - _now() >= min(ROTATE_BEFORE, lifetime / 3):
+            return
+        self._renewal = asyncio.create_task(self._renew(connection, on_new_key))
+
+    async def _renew(self, connection: Connection, on_new_key: Callable[[Key], Awaitable[None]]) -> None:
+        """Renew the key, hand the new one to ``on_new_key``, then use it if the key is still the one renewed.
+
+        A failure leaves the old key in use; the next check tries again.
+        """
+        changes = self._key_changes
+        try:
+            new = await connection.rotate_key()
+        except CommandError as err:
+            _LOGGER.warning("Keeping the old key: the controller refused to renew it (%s)", err.code)
+            return
+        except BoneIOError as err:
+            _LOGGER.warning("Keeping the old key: renewing it failed with %s", type(err).__name__)
+            return
+        try:
+            await on_new_key(new)
+        except Exception:
+            _LOGGER.exception("Keeping the old key: on_new_key failed to store the new one")
+            return
+        if self._running and self._key_changes == changes:
+            self.set_key(new)
 
     async def _drop(self, connection: Connection, error: BoneIOError | None, *, retrying: bool) -> None:
         """Tell the loss of ``connection`` once nothing can use it any more, then close it."""

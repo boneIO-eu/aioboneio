@@ -62,11 +62,10 @@ async def test_answers_find_their_own_request(controller: FakeController, connec
     assert closed.code == "unknown_entity"
 
 
-async def test_rotate_key_returns_the_new_key(connection: Connection, labelled: dict[str, dict[str, Any]]) -> None:
-    expected = labelled["rotate_key-result"]["key"]
-
+async def test_rotate_key_returns_the_new_key(controller: FakeController, connection: Connection) -> None:
     key = await connection.rotate_key()
 
+    (expected,) = controller.renewed
     assert (key.id, key.secret, key.expires_at) == (
         expected["id"],
         expected["secret"],

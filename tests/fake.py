@@ -26,10 +26,9 @@ class FakeController:
     ``subscribe`` and before its ``snapshot``, ``errors`` maps a command to the error
     code of its ``result``, ``silent`` leaves requests unanswered, ``hold`` keeps back
     that many answers and then sends them last first, and ``deaf`` leaves pings
-    unanswered. A ``rotate_key`` is answered with the document's ``rotate_key-result``.
-    ``received`` holds every client message and ``heard`` is set at each one; ``connections``,
-    ``authorizations`` and ``query_strings`` hold the key, the ``Authorization``
-    header and the query string of every accepted connection, in order.
+    unanswered. ``received`` holds every client message and ``heard`` is set at each
+    one; ``connections``, ``authorizations`` and ``query_strings`` hold the key, the
+    ``Authorization`` header and the query string of every accepted connection, in order.
 
     Over HTTP it serves pairing: ``pairing`` answers ``GET /api/native/pairing``
     (built from the authority given to ``start``), ``pairing_second`` the second
@@ -39,8 +38,12 @@ class FakeController:
     body in ``key_requests`` and makes a key valid for ``key_days``. ``route_refusals``
     maps any of the three paths to ``(status, body, headers)`` sent instead.
 
-    A ``rotate_key`` adds the new key to ``keys``; the key it renews is dropped when
-    the new one first opens a connection.
+    A ``rotate_key`` is answered in the shape of the document's ``rotate_key-result``
+    with a new key valid for ``key_days``, whose ``key`` goes into ``renewed``. The key
+    it renews is dropped when the new one first opens a connection; renewing the same
+    key again before that drops the unused new one. ``lose_renewals`` is how many
+    ``rotate_key`` are answered by closing the socket with 1011 instead, after the key
+    was made.
     """
 
     def __init__(self) -> None:
@@ -72,6 +75,8 @@ class FakeController:
         self.tokens: dict[str, str] = {}
         self.key_requests: list[dict[str, Any]] = []
         self.key_days = 365
+        self.renewed: list[dict[str, Any]] = []
+        self.lose_renewals = 0
         self.route_refusals: dict[str, tuple[int, dict[str, Any], dict[str, str]]] = {}
         self._rotated = load_labelled()["rotate_key-result"]
         self._held: list[dict[str, Any]] = []
@@ -168,11 +173,11 @@ class FakeController:
         elif "id" in message and not self.silent:
             error = self.errors.get(message.get("command", ""))
             if error is None and message.get("type") == "rotate_key":
-                answer = {**self._rotated, "id": message["id"]}
-                new = answer["key"]["secret"]
-                self.keys[new] = datetime.now(UTC) + timedelta(days=self.key_days)
-                if new != key:
-                    self._renews[new] = key
+                answer = {**self._rotated, "id": message["id"], "key": self._renew(key)}
+                if self.lose_renewals:
+                    self.lose_renewals -= 1
+                    await ws.close(code=1011)
+                    return
             else:
                 answer = {"type": "result", "id": message["id"], "ok": error is None}
             if error is not None:
@@ -182,6 +187,20 @@ class FakeController:
                 for held in reversed(self._held):
                     await ws.send_json(held)
                 self._held.clear()
+
+    def _renew(self, old: str) -> dict[str, Any]:
+        """Make a key that renews ``old`` and return the ``key`` of the answer; it replaces one not used yet."""
+        for unused, renewed in list(self._renews.items()):
+            if renewed == old:
+                del self._renews[unused]
+                self.keys.pop(unused, None)
+        secret = f"boneio_pat_{secrets.token_urlsafe(24)}"
+        expires = datetime.now(UTC) + timedelta(days=self.key_days)
+        self.keys[secret] = expires
+        self._renews[secret] = old
+        key = {**self._rotated["key"], "id": secrets.token_hex(4), "secret": secret, "expires_at": expires.isoformat()}
+        self.renewed.append(key)
+        return key
 
     async def _pairing(self, request: web.Request) -> web.Response:
         if refused := self._refused(request):

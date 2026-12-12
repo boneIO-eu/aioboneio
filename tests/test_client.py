@@ -341,9 +341,7 @@ async def test_without_a_filter_subscribe_asks_for_everything(controller: FakeCo
     assert controller.received == [{"type": "subscribe", "version": 1}]
 
 
-async def test_commands_go_through_the_open_connection(
-    controller: FakeController, client: Client, labelled: dict[str, dict[str, Any]]
-) -> None:
+async def test_commands_go_through_the_open_connection(controller: FakeController, client: Client) -> None:
     await client.start()
 
     await client.command(COVER, "set_tilt", {"tilt": 70})
@@ -359,7 +357,7 @@ async def test_commands_go_through_the_open_connection(
         "rotate_key",
     ]
     assert controller.received[1]["args"] == {"tilt": 70}
-    assert key.secret == labelled["rotate_key-result"]["key"]["secret"]
+    assert key.secret == controller.renewed[0]["secret"]
 
 
 async def test_a_command_without_a_connection_is_not_connected(controller: FakeController, client: Client) -> None:
