@@ -262,9 +262,9 @@ class Key:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Self:
-        """Reads the answer to ``POST /api/api-keys`` or the ``key`` of a ``rotate_key`` result.
+        """Reads the answer to ``POST /api/api-keys``, the ``key`` of a ``rotate_key`` result, or ``to_dict()``.
 
-        The latter has no ``created_at``: the key is taken as made now.
+        The ``key`` of a ``rotate_key`` result has no ``created_at``: the key is taken as made now.
         """
         inner = data.get("key") if isinstance(data, Mapping) else None
         if isinstance(inner, Mapping):
@@ -275,6 +275,18 @@ class Key:
             created_at=_time(data, "created_at") if "created_at" in data else datetime.now(UTC),
             expires_at=_time(data, "expires_at"),
         )
+
+    def to_dict(self) -> dict[str, str]:
+        """What ``from_dict`` reads back: ``id``, ``secret``, and both times in ISO 8601 with a time zone.
+
+        It holds the secret: keep it where the key itself would be kept.
+        """
+        return {
+            "id": self.id,
+            "secret": self.secret,
+            "created_at": _utc(self.created_at).isoformat(),
+            "expires_at": _utc(self.expires_at).isoformat(),
+        }
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

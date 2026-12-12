@@ -148,6 +148,18 @@ def test_a_key_does_not_show_its_secret(labelled: dict[str, dict[str, Any]]) -> 
     assert made.id == "5e0c19a7"
 
 
+def test_a_key_reads_back_what_it_gives(labelled: dict[str, dict[str, Any]]) -> None:
+    made = Key.from_dict(labelled["api-keys-result"])
+    naive = Key(id="5e0c19a7", secret="boneio_pat_x", created_at=datetime(2026, 1, 2), expires_at=datetime(2027, 1, 2))
+
+    stored = made.to_dict()
+
+    assert set(stored) == {"id", "secret", "created_at", "expires_at"}
+    assert Key.from_dict(stored) == made
+    assert datetime.fromisoformat(naive.to_dict()["expires_at"]) == datetime(2027, 1, 2, tzinfo=UTC)
+    assert Key.from_dict(naive.to_dict()).created_at == datetime(2026, 1, 2, tzinfo=UTC)
+
+
 def test_every_platform_of_the_document_has_a_state_shape() -> None:
     text = DOC.read_text(encoding="utf-8")
     platforms = text[text.index("## Platforms") : text.index("## Availability")]
