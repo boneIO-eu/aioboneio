@@ -185,10 +185,12 @@ async def test_each_message_changes_the_picture_event(
 
     await controller.send(examples["event"])
     await controller.send(without_attributes)
+    await controller.send({**examples["event"], "attributes": None})
 
     assert await heard.next() == EventFired(
         entity_id="boneio_blk_test01_inputin1", event_type="long", attributes={"duration": 1.2}
     )
+    assert await heard.next() == EventFired(entity_id="boneio_blk_test01_inputin1", event_type="long", attributes={})
     assert await heard.next() == EventFired(entity_id="boneio_blk_test01_inputin1", event_type="long", attributes={})
     assert picture(client) == before
 

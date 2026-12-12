@@ -453,8 +453,10 @@ class Client:
             entity = self._entities[entity_id] = replace(old, state=state, available=available)
             return StateChanged(entity=entity)
         if kind == "event":
-            attributes = message.get("attributes", {})
-            if not isinstance(attributes, Mapping):
+            attributes = message.get("attributes")
+            if attributes is None:
+                attributes = {}
+            elif not isinstance(attributes, Mapping):
                 raise ProtocolError("field 'attributes' is not an object")
             return EventFired(
                 entity_id=_str(message, "entity"), event_type=_str(message, "event_type"), attributes=attributes

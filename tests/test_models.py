@@ -90,6 +90,27 @@ def test_fields_this_version_does_not_know_are_kept_aside(examples: dict[str, di
     assert entity.extra == {"glow": 3}
 
 
+def test_a_null_flag_is_read_as_absent(examples: dict[str, dict[str, Any]]) -> None:
+    light = examples["snapshot"]["entities"][1]
+    flags = ("dynamic", "brightness", "position", "tilt", "code_required", "available")
+
+    snapshot = Snapshot.from_dict({**examples["snapshot"], "entities": [{**light, **dict.fromkeys(flags)}]})
+
+    assert len(snapshot.entities) == 1
+    entity = snapshot.entities[0]
+    assert (entity.dynamic, entity.brightness, entity.position, entity.tilt, entity.code_required) == (False,) * 5
+    assert entity.available is True
+
+
+def test_a_null_list_is_read_as_absent(examples: dict[str, dict[str, Any]]) -> None:
+    lists = ("commands", "members", "event_types", "options", "modes", "supported_features")
+
+    entity = Entity.from_dict({**examples["entity_added"]["entity"], **dict.fromkeys(lists)})
+
+    assert entity.commands == frozenset()
+    assert (entity.members, entity.event_types, entity.options, entity.modes, entity.supported_features) == ((),) * 5
+
+
 def test_an_entity_without_an_id_is_a_protocol_error(examples: dict[str, dict[str, Any]]) -> None:
     data = dict(examples["entity_added"]["entity"])
     del data["id"]

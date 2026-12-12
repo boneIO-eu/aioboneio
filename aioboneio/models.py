@@ -42,7 +42,8 @@ def _int(data: Mapping[str, Any], key: str) -> int:
 
 
 def _bool(data: Mapping[str, Any], key: str, default: bool | None = None) -> bool:
-    if default is not None and key not in data:
+    """The boolean ``key``; with a ``default``, that is what an absent or null field reads as."""
+    if default is not None and data.get(key) is None:
         return default
     value = _value(data, key)
     if not isinstance(value, bool):
@@ -67,7 +68,10 @@ def _opt_float(data: Mapping[str, Any], key: str) -> float | None:
 
 
 def _strs(data: Mapping[str, Any], key: str) -> tuple[str, ...]:
-    value = data.get(key, [])
+    """The list of strings ``key``; empty when the field is absent or null."""
+    value = data.get(key)
+    if value is None:
+        return ()
     if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
         raise _wrong(key, "a list of strings")
     return tuple(value)
