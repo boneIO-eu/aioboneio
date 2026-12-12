@@ -10,6 +10,18 @@ requires-python = ">=3.13"
 license = "Apache-2.0"
 dependencies = ["aiohttp>=3.14.3"]
 dynamic = ["version"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Framework :: AsyncIO",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Home Automation",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://github.com/boneIO-eu/aioboneio"
+Protocol = "https://github.com/boneIO-eu/aioboneio/blob/main/tests/protocol/NATIVE_API.md"
 
 [project.optional-dependencies]
 dev = [
