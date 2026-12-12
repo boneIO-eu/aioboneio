@@ -1,5 +1,6 @@
 """Asyncio client for the native API of boneIO Black controllers."""
 
+from .connection import PROTOCOL_VERSION, Connection
 from .errors import (
     BoneIOError,
     CannotConnect,
@@ -53,6 +54,7 @@ from .trust import authority, comparison_code, pinned_context
 __version__ = "0.1.0"
 
 __all__ = [
+    "PROTOCOL_VERSION",
     "STATE_SHAPES",
     "AlarmState",
     "Area",
@@ -64,6 +66,7 @@ __all__ = [
     "ClimateState",
     "CommandError",
     "Connected",
+    "Connection",
     "ControllerReady",
     "CoverState",
     "Device",

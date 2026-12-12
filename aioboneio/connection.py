@@ -1,0 +1,200 @@
+"""One WebSocket connection to a boneIO Black controller, from the handshake to the snapshot."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import ssl
+from collections.abc import Sequence
+from typing import Any, Literal
+
+import aiohttp
+
+from .errors import (
+    BoneIOError,
+    CannotConnect,
+    CertificateError,
+    Forbidden,
+    InvalidAuth,
+    NotConnected,
+    ProtocolError,
+    RateLimited,
+    UnsupportedVersion,
+)
+from .models import Hello, Snapshot
+
+_LOGGER = logging.getLogger(__name__)
+
+PROTOCOL_VERSION = 1
+HEARTBEAT_SECONDS = 20.0
+
+
+class Connection:
+    """An open connection whose reader task routes every server message until the socket ends.
+
+    A ``snapshot`` goes to the waiting ``subscribe``; every other message but a
+    ``result`` goes, unchanged and in order, to ``receive()``. Once the socket ends,
+    ``receive()``, ``subscribe()`` and the waiting ``subscribe`` raise the error that
+    ended it.
+    """
+
+    def __init__(self, ws: aiohttp.ClientWebSocketResponse[Literal[True]], hello: Hello) -> None:
+        self.hello = hello
+        self._ws = ws
+        self._messages: asyncio.Queue[dict[str, Any] | BoneIOError] = asyncio.Queue()
+        self._snapshot: asyncio.Future[dict[str, Any]] | None = None
+        self._error: BoneIOError | None = None
+        self._reader = asyncio.create_task(self._read())
+
+    @property
+    def closed(self) -> bool:
+        return self._error is not None
+
+    @classmethod
+    async def open(
+        cls,
+        session: aiohttp.ClientSession,
+        url: str,
+        key: str,
+        tls: ssl.SSLContext | None,
+        *,
+        timeout: float = 10.0,
+    ) -> Connection:
+        """Connect with ``key`` and read ``hello``; ``tls=None`` means plain ``ws://``."""
+        try:
+            async with asyncio.timeout(timeout):
+                ws = await session.ws_connect(
+                    url,
+                    headers={"Authorization": f"Bearer {key}"},
+                    heartbeat=HEARTBEAT_SECONDS,
+                    ssl=tls if tls is not None else False,
+                    # Without ws_close, close() waits 10 s for the CLOSE frame of a controller that is gone.
+                    timeout=aiohttp.ClientWSTimeout(ws_close=2.0),
+                )
+                try:
+                    data = _decode(await ws.receive())
+                    if data.get("type") != "hello":
+                        raise ProtocolError("the first message is not hello")
+                    hello = Hello.from_dict(data)
+                    if hello.min_version > PROTOCOL_VERSION or hello.version < PROTOCOL_VERSION:
+                        raise UnsupportedVersion(hello.version, hello.min_version)
+                except BaseException:
+                    await ws.close()
+                    raise
+        except aiohttp.WSServerHandshakeError as err:
+            raise _refusal(err) from err
+        except aiohttp.ClientConnectorCertificateError as err:
+            raise CertificateError(str(err)) from err
+        except (aiohttp.ClientError, TimeoutError, OSError) as err:
+            raise CannotConnect(str(err) or "the controller did not answer in time") from err
+        return cls(ws, hello)
+
+    async def subscribe(self, entities: Sequence[str] | None = None, *, timeout: float = 30.0) -> Snapshot:
+        """Start or restart the stream, only for ``entities`` when given, and return its snapshot."""
+        message: dict[str, Any] = {"type": "subscribe", "version": PROTOCOL_VERSION}
+        if entities is not None:
+            message["entities"] = list(entities)
+        self._snapshot = asyncio.get_running_loop().create_future()
+        try:
+            await self._send(message)
+            async with asyncio.timeout(timeout):
+                data = await self._snapshot
+        except TimeoutError as err:
+            raise CannotConnect("no snapshot came in time") from err
+        finally:
+            self._snapshot = None
+        return Snapshot.from_dict(data)
+
+    async def receive(self) -> dict[str, Any]:
+        """The next server message other than a ``result`` and a ``snapshot``, as it came."""
+        message = await self._messages.get()
+        if isinstance(message, BoneIOError):
+            self._messages.put_nowait(message)
+            raise message
+        return message
+
+    async def close(self) -> None:
+        """Close the socket and end the reader; safe to call again and after the controller closed."""
+        self._reader.cancel()
+        await asyncio.wait([self._reader])
+        self._end(NotConnected())
+        await self._ws.close()
+
+    async def _send(self, message: dict[str, Any]) -> None:
+        if self._error is not None:
+            raise self._error
+        try:
+            await self._ws.send_json(message)
+        except ConnectionError as err:
+            raise NotConnected() from err
+
+    async def _read(self) -> None:
+        try:
+            while True:
+                self._route(_decode(await self._ws.receive()))
+        except ProtocolError as err:
+            self._end(err)
+            await self._ws.close(code=aiohttp.WSCloseCode.UNSUPPORTED_DATA)
+        except BoneIOError as err:
+            self._end(err)
+
+    def _route(self, message: dict[str, Any]) -> None:
+        kind = message.get("type")
+        if kind == "result":
+            _LOGGER.debug("Passing over a result no request waits for: %s", message.get("id"))
+        elif kind == "snapshot":
+            if self._snapshot is not None and not self._snapshot.done():
+                self._snapshot.set_result(message)
+            else:
+                _LOGGER.debug("Passing over a snapshot no subscribe waits for")
+        else:
+            self._messages.put_nowait(message)
+
+    def _end(self, error: BoneIOError) -> None:
+        """Hand ``error`` to everyone waiting on the connection, and to everyone who asks later."""
+        if self._error is not None:
+            return
+        self._error = error
+        if self._snapshot is not None and not self._snapshot.done():
+            self._snapshot.set_exception(error)
+        self._messages.put_nowait(error)
+
+
+def _decode(message: aiohttp.WSMessage) -> dict[str, Any]:
+    """The JSON object of a text frame; for anything else, raises the error that ends the connection."""
+    if message.type is aiohttp.WSMsgType.TEXT:
+        try:
+            data = json.loads(message.data)
+        except ValueError as err:
+            raise ProtocolError("a frame is not JSON") from err
+        if not isinstance(data, dict):
+            raise ProtocolError("a frame is not a JSON object")
+        return data
+    if message.type is aiohttp.WSMsgType.BINARY:
+        raise ProtocolError("a binary frame")
+    if message.type is aiohttp.WSMsgType.CLOSE:
+        # The code of the CLOSE frame itself: ws.close_code reads 1006 when the transport went first.
+        if message.data == 4001:
+            raise InvalidAuth("the key was revoked or expired")
+        if message.data == 4010:
+            raise UnsupportedVersion(None, None)
+        raise NotConnected(message.data)
+    # CLOSED, CLOSING, or ERROR when the transport broke or the peer stopped answering pings.
+    raise NotConnected()
+
+
+def _refusal(err: aiohttp.WSServerHandshakeError) -> BoneIOError:
+    """The error for a handshake answered with an HTTP status instead of the upgrade."""
+    if err.status == 401:
+        return InvalidAuth("the key was refused")
+    if err.status == 403:
+        return Forbidden()
+    if err.status == 429:
+        header = err.headers.get("Retry-After", "") if err.headers is not None else ""
+        try:
+            retry_after: float | None = float(header)
+        except ValueError:
+            retry_after = None
+        return RateLimited(retry_after)
+    return CannotConnect(f"the controller refused the connection with HTTP {err.status}")

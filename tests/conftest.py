@@ -1,4 +1,4 @@
-"""The protocol document's examples, and certificates and a TLS server to test trust with, as fixtures."""
+"""The protocol document's examples, certificates and a TLS server to test trust with, and a fake controller."""
 
 import json
 import re
@@ -9,14 +9,18 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from ipaddress import ip_address
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+import aiohttp
 import pytest
 from aiohttp import web
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
+
+if TYPE_CHECKING:
+    from fake import FakeController
 
 DOC = Path(__file__).parent / "protocol" / "NATIVE_API.md"
 _JSON_BLOCK = re.compile(r"^```json\n(.*?)^```", re.MULTILINE | re.DOTALL)
@@ -192,3 +196,20 @@ async def tls_site() -> AsyncIterator[TlsSite]:
     yield start
     for runner in runners:
         await runner.cleanup()
+
+
+@pytest.fixture
+async def controller() -> AsyncIterator["FakeController"]:
+    """A fake controller listening on 127.0.0.1 over plain WebSocket; ``controller.port`` is its port."""
+    from fake import FakeController  # fake imports this module, so not at the top
+
+    fake = FakeController()
+    await fake.start()
+    yield fake
+    await fake.stop()
+
+
+@pytest.fixture
+async def session() -> AsyncIterator[aiohttp.ClientSession]:
+    async with aiohttp.ClientSession() as session:
+        yield session
