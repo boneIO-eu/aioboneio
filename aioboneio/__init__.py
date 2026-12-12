@@ -48,6 +48,7 @@ from .models import (
     ValveState,
     WaterHeaterState,
 )
+from .trust import authority, comparison_code, pinned_context
 
 __version__ = "0.1.0"
 
@@ -96,4 +97,7 @@ __all__ = [
     "UpdateState",
     "ValveState",
     "WaterHeaterState",
+    "authority",
+    "comparison_code",
+    "pinned_context",
 ]

@@ -1,11 +1,22 @@
-"""The protocol document's examples, as fixtures."""
+"""The protocol document's examples, and certificates and a TLS server to test trust with, as fixtures."""
 
 import json
 import re
+import ssl
+import tempfile
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Any
 
 import pytest
+from aiohttp import web
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
 
 DOC = Path(__file__).parent / "protocol" / "NATIVE_API.md"
 _JSON_BLOCK = re.compile(r"^```json\n(.*?)^```", re.MULTILINE | re.DOTALL)
@@ -48,3 +59,136 @@ def examples() -> dict[str, dict[str, Any]]:
 @pytest.fixture
 def labelled() -> dict[str, dict[str, Any]]:
     return load_labelled()
+
+
+type MakeCa = Callable[[str], tuple[x509.Certificate, ec.EllipticCurvePrivateKey]]
+type MakeLeaf = Callable[..., tuple[bytes, bytes]]
+type ServerContext = Callable[[tuple[bytes, bytes]], ssl.SSLContext]
+type TlsSite = Callable[[ssl.SSLContext], Awaitable[int]]
+
+
+@dataclass(frozen=True)
+class Authority:
+    """A certificate authority with its key, and its certificate as DER and as PEM text."""
+
+    cert: x509.Certificate
+    key: ec.EllipticCurvePrivateKey
+    der: bytes
+    pem: str
+
+
+def _certificate(
+    subject: x509.Name,
+    issuer: x509.Name,
+    public_key: ec.EllipticCurvePublicKey,
+    signing_key: ec.EllipticCurvePrivateKey,
+    extensions: list[tuple[x509.ExtensionType, bool]],
+) -> x509.Certificate:
+    now = datetime.now(UTC)
+    builder = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(issuer)
+        .public_key(public_key)
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(hours=1))
+        .not_valid_after(now + timedelta(days=1))
+    )
+    for extension, critical in extensions:
+        builder = builder.add_extension(extension, critical=critical)
+    return builder.sign(signing_key, hashes.SHA256())
+
+
+@pytest.fixture(scope="session")
+def make_ca() -> MakeCa:
+    """``make_ca(name)`` is a new self-signed certificate authority named ``name`` and its key."""
+
+    def make(name: str) -> tuple[x509.Certificate, ec.EllipticCurvePrivateKey]:
+        key = ec.generate_private_key(ec.SECP256R1())
+        subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
+        cert = _certificate(
+            subject, subject, key.public_key(), key, [(x509.BasicConstraints(ca=True, path_length=None), True)]
+        )
+        return cert, key
+
+    return make
+
+
+@pytest.fixture(scope="session")
+def make_leaf() -> MakeLeaf:
+    """``make_leaf(ca, ca_key, ip)`` is a server certificate signed by ``ca`` and its key, both PEM.
+
+    The certificate names the IP address ``ip`` and the DNS name ``localhost``, and no other.
+    """
+
+    def make(ca: x509.Certificate, ca_key: ec.EllipticCurvePrivateKey, ip: str = "127.0.0.1") -> tuple[bytes, bytes]:
+        key = ec.generate_private_key(ec.SECP256R1())
+        names = x509.SubjectAlternativeName([x509.IPAddress(ip_address(ip)), x509.DNSName("localhost")])
+        cert = _certificate(
+            x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")]),
+            ca.subject,
+            key.public_key(),
+            ca_key,
+            [(x509.BasicConstraints(ca=False, path_length=None), True), (names, False)],
+        )
+        key_pem = key.private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+        )
+        return cert.public_bytes(serialization.Encoding.PEM), key_pem
+
+    return make
+
+
+@pytest.fixture(scope="session")
+def server_context() -> ServerContext:
+    """``server_context(leaf)`` is a server TLS context serving ``leaf``, a pair from ``make_leaf``."""
+
+    def make(leaf: tuple[bytes, bytes]) -> ssl.SSLContext:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        with tempfile.TemporaryDirectory() as directory:
+            cert_file, key_file = Path(directory) / "cert.pem", Path(directory) / "key.pem"
+            cert_file.write_bytes(leaf[0])
+            key_file.write_bytes(leaf[1])
+            context.load_cert_chain(cert_file, key_file)
+        return context
+
+    return make
+
+
+def _authority(make_ca: MakeCa, name: str) -> Authority:
+    cert, key = make_ca(name)
+    der = cert.public_bytes(serialization.Encoding.DER)
+    return Authority(cert, key, der, cert.public_bytes(serialization.Encoding.PEM).decode())
+
+
+@pytest.fixture(scope="session")
+def ca(make_ca: MakeCa) -> Authority:
+    return _authority(make_ca, "boneIO Black test root")
+
+
+@pytest.fixture(scope="session")
+def other_ca(make_ca: MakeCa) -> Authority:
+    return _authority(make_ca, "Other test root")
+
+
+@pytest.fixture
+async def tls_site() -> AsyncIterator[TlsSite]:
+    """``await tls_site(context)`` serves ``GET /`` over TLS with ``context`` on 127.0.0.1 and gives the port."""
+    runners: list[web.AppRunner] = []
+
+    async def hello(request: web.Request) -> web.Response:
+        return web.Response(text="boneIO Black")
+
+    async def start(context: ssl.SSLContext) -> int:
+        app = web.Application()
+        app.router.add_get("/", hello)
+        runner = web.AppRunner(app, shutdown_timeout=0)
+        await runner.setup()
+        runners.append(runner)
+        await web.TCPSite(runner, "127.0.0.1", 0, ssl_context=context).start()
+        port: int = runner.addresses[0][1]
+        return port
+
+    yield start
+    for runner in runners:
+        await runner.cleanup()
