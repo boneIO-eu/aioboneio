@@ -58,7 +58,7 @@ _LOGGER = logging.getLogger(__name__)
 # Seconds between attempts to connect again, one after another; the last is repeated.
 BACKOFF_SECONDS = (1, 2, 4, 8, 16, 32, 60)
 # Errors a new attempt with the same address and key cannot mend.
-_FINAL = (InvalidAuth, CertificateError, UnsupportedVersion)
+_FINAL = (InvalidAuth, UnsupportedVersion)
 # A key is renewed once less than this, or a third of its lifetime if that is shorter, is left.
 ROTATE_BEFORE = timedelta(days=30)
 # Seconds between checks of the key while a connection stays open; one also follows every snapshot.
@@ -91,7 +91,10 @@ class Client:
 
     From ``start()`` to ``stop()`` one task owns the connection: it connects
     again after a loss, waiting ``BACKOFF_SECONDS`` between attempts, until an
-    error a retry cannot mend halts it. Every loss is told once; a failed attempt
+    error a retry cannot mend (``InvalidAuth``, ``UnsupportedVersion``) halts it;
+    after ``Forbidden`` or ``CertificateError`` it waits the last of
+    ``BACKOFF_SECONDS``, and a certificate that does not check never gets the
+    key. Every loss is told once; a failed attempt
     is told only when its error class or ``retrying`` differs from what was told
     last. The picture stays as it was until the next snapshot replaces it.
 
@@ -495,8 +498,9 @@ class Client:
 
 def _delay(error: BoneIOError, failures: int) -> float:
     """Seconds to wait after ``error`` that followed ``failures`` failed attempts in a row."""
-    if isinstance(error, Forbidden):
-        # A controller whose native API is turned off: ask now and then whether it is back on.
+    if isinstance(error, Forbidden | CertificateError):
+        # A controller whose native API is turned off, or whose certificate does not check (until its clock is
+        # set, after a power cut): ask now and then. A certificate that does not check gets no key.
         backoff = BACKOFF_SECONDS[-1]
     else:
         backoff = BACKOFF_SECONDS[min(failures, len(BACKOFF_SECONDS) - 1)]

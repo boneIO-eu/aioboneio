@@ -212,17 +212,22 @@ async def test_a_revoked_key_stops_it(
     assert client.connected is False
 
 
-async def test_a_changed_certificate_stops_it(
+async def test_a_certificate_that_does_not_check_is_tried_again_slowly(
     controller: FakeController,
     session: aiohttp.ClientSession,
     ca: Authority,
     other_ca: Authority,
     make_leaf: MakeLeaf,
     server_context: ServerContext,
+    attempts: Attempts,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(aioboneio.client, "BACKOFF_SECONDS", (0.01, 0.01, 0.01, 0.4))
     port = controller.port
     await controller.stop()
     await controller.start(port=port, tls=server_context(make_leaf(ca.cert, ca.key)))
+    with pytest.raises(CertificateError):
+        await Client(session, "127.0.0.1", KEY, tls=pinned_context(other_ca.der), port=port).start()
     client = Client(session, "127.0.0.1", KEY, tls=pinned_context(ca.der), port=port)
     heard = Heard()
     client.listen(heard)
@@ -231,10 +236,31 @@ async def test_a_changed_certificate_stops_it(
 
         await controller.stop()
         await controller.start(port=port, tls=server_context(make_leaf(other_ca.cert, other_ca.key)))
+        while not isinstance((refused := await heard.until(Disconnected)).error, CertificateError):
+            pass
+        assert isinstance(refused, Disconnected) and refused.retrying is True
+        failed = len(attempts.failed)
+        await attempts.until_failed(failed + 1)
 
-        assert isinstance((await halted(heard)).error, CertificateError)
+        # The last of BACKOFF_SECONDS, less its jitter, not the next one in line.
+        assert attempts.begun[-1] - attempts.failed[failed - 1] >= 0.4 * 0.8
+        assert controller.connections == [KEY]
+        assert all(event.retrying for event in heard.events if isinstance(event, Disconnected))
+
+        await controller.stop()
+        await controller.start(port=port, tls=server_context(make_leaf(ca.cert, ca.key)))
+        await heard.until(SnapshotLoaded)
+
+        assert client.connected
+        assert controller.connections == [KEY, KEY]
     finally:
         await client.stop()
+
+
+def test_a_certificate_that_does_not_check_waits_the_longest_backoff() -> None:
+    assert (
+        aioboneio.client._delay(CertificateError("unknown authority"), 0) >= 0.8 * aioboneio.client.BACKOFF_SECONDS[-1]
+    )
 
 
 async def test_a_controller_with_the_api_turned_off_is_asked_again(
