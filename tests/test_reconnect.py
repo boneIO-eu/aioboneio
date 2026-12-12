@@ -379,6 +379,86 @@ async def test_stop_while_waiting_for_the_snapshot_tells_once(
         await controller.idle.wait()
 
 
+async def test_a_second_stop_waits_for_the_first_and_a_waiting_start_ends(
+    controller: FakeController, client: Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    subscribing, closing, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    original_close = Connection.close
+
+    async def hangs(self: Connection, entities: Any = None) -> Snapshot:
+        subscribing.set()
+        await asyncio.Event().wait()
+        raise AssertionError("never answers")
+
+    async def held(self: Connection) -> None:
+        # Stands in for a controller that does not answer the CLOSE frame.
+        closing.set()
+        await release.wait()
+        await original_close(self)
+
+    monkeypatch.setattr(Connection, "subscribe", hangs)
+    monkeypatch.setattr(Connection, "close", held)
+    heard = Heard()
+    client.listen(heard)
+    tasks = client_side_tasks()
+    starting = asyncio.create_task(client.start())
+    async with asyncio.timeout(5):
+        await subscribing.wait()
+
+    first = asyncio.create_task(client.stop())
+    async with asyncio.timeout(5):
+        await closing.wait()
+    second = asyncio.create_task(client.stop())
+    for _ in range(2):
+        await asyncio.sleep(0)
+
+    with pytest.raises(NotConnected):
+        async with asyncio.timeout(5):
+            await starting
+    assert not first.done() and not second.done()
+    release.set()
+    async with asyncio.timeout(5):
+        await asyncio.gather(first, second)
+    assert client_side_tasks() == tasks
+    assert told(heard) == [(Connected, None, None), (Disconnected, type(None), False)]
+
+
+async def test_a_start_after_a_stop_leaves_the_earlier_waiting_start_ended(
+    controller: FakeController, client: Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    subscribing = asyncio.Event()
+    original_subscribe = Connection.subscribe
+
+    async def hangs_once(self: Connection, entities: Any = None) -> Snapshot:
+        if not subscribing.is_set():
+            subscribing.set()
+            await asyncio.Event().wait()
+        return await original_subscribe(self, entities)
+
+    monkeypatch.setattr(Connection, "subscribe", hangs_once)
+    heard = Heard()
+    client.listen(heard)
+    earlier = asyncio.create_task(client.start())
+    async with asyncio.timeout(5):
+        await subscribing.wait()
+
+    stopping = asyncio.create_task(client.stop())
+    later = asyncio.create_task(client.start())
+
+    with pytest.raises(NotConnected):
+        async with asyncio.timeout(5):
+            await earlier
+    async with asyncio.timeout(5):
+        await asyncio.gather(stopping, later)
+    assert client.connected
+    assert told(heard) == [
+        (Connected, None, None),
+        (Disconnected, type(None), False),
+        (Connected, None, None),
+        (SnapshotLoaded, None, None),
+    ]
+
+
 async def test_two_starts_at_once_open_one_connection(controller: FakeController, client: Client) -> None:
     results = await asyncio.gather(client.start(), client.start(), return_exceptions=True)
 

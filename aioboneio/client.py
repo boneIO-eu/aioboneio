@@ -90,6 +90,8 @@ class Client:
         self._running = False
         # True once the run gave up on an error a retry cannot mend, from before that is told.
         self._halted = False
+        # How many times stop() was called; a run that sees it change was stopped, not replaced.
+        self._stops = 0
         # What start() waits for until the first snapshot is loaded.
         self._started: asyncio.Future[None] | None = None
         # The error class and ``retrying`` of the last Disconnected told since the last Connected.
@@ -163,22 +165,29 @@ class Client:
             raise RuntimeError("the client is started already")
         self._running, self._halted = True, False
         self._started = started = asyncio.get_running_loop().create_future()
-        self._task = asyncio.create_task(self._run(self._task))
+        self._task = asyncio.create_task(self._run(self._task, self._stops))
         try:
             await started
         except BaseException:
-            await self.stop()
+            # Still the waiting start, so cancelled itself: end what it began. A failed first
+            # connection or a stop() has settled it, and the run that settled it has ended.
+            if self._started is started:
+                await self.stop()
             raise
 
     async def stop(self) -> None:
         """End the connection and every task of the client before returning.
 
-        Tells ``Disconnected`` only if the connection was open.
+        Tells ``Disconnected`` only if the connection was open. A ``start()`` still waiting raises
+        ``NotConnected``. Called again before the first returned, it waits for the same end.
         """
         self._running = False
-        if self._task is not None:
-            self._task.cancel()
-            await asyncio.wait([self._task])
+        self._stops += 1
+        self._settle_start(NotConnected())
+        task = self._task
+        if task is not None:
+            _cancel(task)
+            await asyncio.wait([task])
 
     async def command(self, entity_id: str, command: str, args: Mapping[str, Any] | None = None) -> None:
         """Tell an entity to do one of its ``commands``; the effect comes later as a ``StateChanged``."""
@@ -210,11 +219,14 @@ class Client:
             # Whatever the new run meets is news to the listeners.
             self._told = None
             self._halted = False
-        self._task = asyncio.create_task(self._run(previous))
-        previous.cancel()
+        self._task = asyncio.create_task(self._run(previous, self._stops))
+        _cancel(previous)
 
-    async def _run(self, previous: asyncio.Task[None] | None) -> None:
-        """Hold a connection until stopped, replaced by a newer run, or halted by an error a retry cannot mend."""
+    async def _run(self, previous: asyncio.Task[None] | None, stops: int) -> None:
+        """Hold a connection until stopped, replaced by a newer run, or halted by an error a retry cannot mend.
+
+        ``stops`` is the count of ``stop()`` calls when the run was made.
+        """
         connection: Connection | None = None
         try:
             if previous is not None:
@@ -257,6 +269,7 @@ class Client:
                     self._tell(Disconnected(error=error, retrying=retrying))
                 self._told = (type(error), retrying)
                 if first:
+                    self._running = False
                     self._settle_start(error)
                     return
                 if not retrying:
@@ -270,10 +283,8 @@ class Client:
             if connection is not None:
                 if self._connection is connection:
                     self._connection = None
-                    self._tell(Disconnected(error=None, retrying=self._running))
+                    self._tell(Disconnected(error=None, retrying=self._stops == stops))
                 await connection.close()
-            if not self._running:
-                self._settle_start(NotConnected())
 
     def _settle_start(self, error: BoneIOError | None) -> None:
         """End the wait of ``start()``, if it still waits, with ``error`` or with success."""
@@ -349,6 +360,12 @@ class Client:
                 listener(event)
             except Exception:
                 _LOGGER.exception("A listener failed on %s", type(event).__name__)
+
+
+def _cancel(task: asyncio.Task[None]) -> None:
+    """Cancel ``task`` unless it is cancelled already: a second cancel would cut its clean-up short."""
+    if task.cancelling() == 0:
+        task.cancel()
 
 
 def _delay(error: BoneIOError, failures: int) -> float:
