@@ -223,6 +223,55 @@ async def test_pairing_errors(
         assert caught.value.code == "https_required"
 
 
+@pytest.mark.parametrize(
+    ("path", "refusal", "error"),
+    [
+        (PAIRING_PATH, (404, {"detail": "Not Found"}, {}), NotEnabled),
+        (PAIRING_PATH, (503, {"detail": "No authority yet", "code": "ca_not_ready"}, {}), NotReady),
+        ("/api/login", (401, {"detail": "Invalid credentials"}, {}), InvalidAuth),
+        ("/api/login", (429, {"detail": "Too many sign-in attempts."}, {"Retry-After": "30"}), RateLimited),
+    ],
+    ids=["turned off", "no authority yet", "wrong password", "too many logins"],
+)
+async def test_a_session_that_raises_for_status_reads_the_same(
+    controller: FakeController, path: str, refusal: tuple[int, dict[str, Any], dict[str, str]], error: type[BoneIOError]
+) -> None:
+    controller.route_refusals[path] = refusal
+
+    async with aiohttp.ClientSession(raise_for_status=True) as session:
+        with pytest.raises(error):
+            await make_key(session, controller)
+
+
+async def test_an_address_that_is_no_address_is_refused_before_anything_is_sent(
+    controller: FakeController, session: aiohttp.ClientSession
+) -> None:
+    async with asyncio.timeout(5):
+        offer = await fetch_pairing(session, HOST, controller.port)
+
+    with pytest.raises(ValueError):
+        await fetch_pairing(session, f"{HOST}/x", controller.port)
+    with pytest.raises(ValueError):
+        await create_key(session, f"{HOST}/x", controller.port, offer, "admin", PASSWORD, name="Home Assistant")
+    with pytest.raises(ValueError):
+        await exchange_key(session, f"{HOST}/x", controller.port, offer, KEY)
+
+    assert controller.logins == 0
+    assert controller.connections == []
+
+
+@pytest.mark.parametrize("host", ["::1", "[::1]"])
+async def test_an_ipv6_literal_is_taken_with_or_without_brackets(session: aiohttp.ClientSession, host: str) -> None:
+    with socket.socket(socket.AF_INET6) as unused:
+        unused.bind(("::1", 0))
+        port = unused.getsockname()[1]
+
+    # Nothing listens there: an address that was taken is one that could not be reached.
+    with pytest.raises(CannotConnect):
+        async with asyncio.timeout(5):
+            await fetch_pairing(session, host, port)
+
+
 async def test_a_wrong_password_is_invalid_auth(controller: FakeController, session: aiohttp.ClientSession) -> None:
     with pytest.raises(InvalidAuth):
         await make_key(session, controller, "not the password")

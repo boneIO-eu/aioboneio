@@ -6,11 +6,13 @@ import asyncio
 import itertools
 import json
 import logging
+import math
 import ssl
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
 import aiohttp
+from yarl import URL
 
 from .errors import (
     BoneIOError,
@@ -30,6 +32,7 @@ _LOGGER = logging.getLogger(__name__)
 
 PROTOCOL_VERSION = 1
 HEARTBEAT_SECONDS = 20.0
+SOCKET_PATH = "/api/native/ws"
 
 
 class Connection:
@@ -65,14 +68,20 @@ class Connection:
         *,
         timeout: float = 10.0,
     ) -> Connection:
-        """Connect with ``key`` and read ``hello``; ``tls=None`` means plain ``ws://``."""
+        """Connect with ``key`` and read ``hello``.
+
+        ``tls=None`` checks the certificate of a ``wss://`` address against the system's authorities; a ``ws://``
+        address has none. A key that cannot be sent in a header is ``InvalidAuth`` before anything is sent.
+        """
+        if not key or any(char.isspace() or not char.isprintable() for char in key):
+            raise InvalidAuth("the key is empty or holds white space or control characters")
         try:
             async with asyncio.timeout(timeout):
                 ws = await session.ws_connect(
                     url,
                     headers={"Authorization": f"Bearer {key}"},
                     heartbeat=HEARTBEAT_SECONDS,
-                    ssl=tls if tls is not None else False,
+                    ssl=tls if tls is not None else True,
                     # Without ws_close, close() waits 10 s for the CLOSE frame of a controller that is gone.
                     timeout=aiohttp.ClientWSTimeout(ws_close=2.0),
                 )
@@ -86,7 +95,8 @@ class Connection:
                 except BaseException:
                     await ws.close()
                     raise
-        except aiohttp.WSServerHandshakeError as err:
+        except aiohttp.ClientResponseError as err:
+            # The handshake's own error, or the one of a session made with raise_for_status.
             failure: BoneIOError = _refusal(err)
         except aiohttp.ClientConnectorCertificateError as err:
             failure = CertificateError(str(err))
@@ -253,7 +263,7 @@ def _decode(message: aiohttp.WSMessage) -> dict[str, Any]:
     raise NotConnected()
 
 
-def _refusal(err: aiohttp.WSServerHandshakeError) -> BoneIOError:
+def _refusal(err: aiohttp.ClientResponseError) -> BoneIOError:
     """The error for a handshake answered with an HTTP status instead of the upgrade."""
     if err.status == 401:
         return InvalidAuth("the key was refused")
@@ -265,8 +275,23 @@ def _refusal(err: aiohttp.WSServerHandshakeError) -> BoneIOError:
 
 
 def _retry_after(headers: Mapping[str, str] | None) -> float | None:
-    """The seconds of a ``Retry-After`` header, when it holds a number."""
+    """The seconds of a ``Retry-After`` header, when it holds a finite number that is not negative."""
     try:
-        return float(headers.get("Retry-After", "")) if headers is not None else None
+        seconds = float(headers.get("Retry-After", "")) if headers is not None else math.nan
     except ValueError:
-        return None
+        seconds = math.nan
+    return seconds if math.isfinite(seconds) and seconds >= 0 else None
+
+
+def _url(scheme: str, host: str, port: int, path: str) -> URL:
+    """The URL of ``path`` at ``host`` and ``port``; an IPv6 literal may come with or without its brackets.
+
+    Raises:
+        ValueError: ``host`` is not a host name or address, or ``port`` is not a port.
+    """
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    try:
+        return URL.build(scheme=scheme, host=host, port=port, path=path)
+    except (TypeError, ValueError) as err:
+        raise ValueError(f"not an address of a controller: {err}") from None

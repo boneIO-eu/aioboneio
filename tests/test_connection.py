@@ -1,4 +1,5 @@
 import asyncio
+import socket
 from typing import Any
 
 import aiohttp
@@ -35,6 +36,7 @@ async def test_it_opens_with_the_key_in_the_header_and_reads_hello(
     assert controller.query_strings == [""]
 
 
+@pytest.mark.parametrize("raise_for_status", [False, True], ids=["plain session", "session raising for status"])
 @pytest.mark.parametrize(
     ("refuse", "error"),
     [
@@ -47,17 +49,62 @@ async def test_it_opens_with_the_key_in_the_header_and_reads_hello(
 )
 async def test_refusals(
     controller: FakeController,
-    session: aiohttp.ClientSession,
     refuse: tuple[int, str, dict[str, str]],
     error: type[Exception],
+    raise_for_status: bool,
 ) -> None:
     controller.refuse = refuse
 
-    with pytest.raises(error) as caught:
-        await Connection.open(session, url(controller), KEY, None)
+    async with aiohttp.ClientSession(raise_for_status=raise_for_status) as session:
+        with pytest.raises(error) as caught:
+            await Connection.open(session, url(controller), KEY, None)
 
     if isinstance(caught.value, RateLimited):
         assert caught.value.retry_after == 7
+    assert controller.connections == []
+
+
+@pytest.mark.parametrize("retry_after", ["inf", "nan", "-1", "1e400", "soon"])
+async def test_a_retry_after_that_is_no_wait_is_left_out(
+    controller: FakeController, session: aiohttp.ClientSession, retry_after: str
+) -> None:
+    controller.refuse = (429, "rate_limited", {"Retry-After": retry_after})
+
+    with pytest.raises(RateLimited) as caught:
+        await Connection.open(session, url(controller), KEY, None)
+
+    assert caught.value.retry_after is None
+
+
+@pytest.mark.parametrize(
+    "key", ["", f"{KEY}\n", f"{KEY}\r\nX-Other: 1", f"{KEY} x", f"\t{KEY}", f"{KEY}\x00", f"{KEY}\x7f"]
+)
+async def test_a_key_that_cannot_be_a_header_is_invalid_auth_before_connecting(
+    session: aiohttp.ClientSession, key: str
+) -> None:
+    with socket.socket() as unused:
+        unused.bind(("127.0.0.1", 0))
+        port = unused.getsockname()[1]
+
+    # Nothing listens on the port: an attempt to connect would be CannotConnect.
+    with pytest.raises(InvalidAuth) as caught:
+        await Connection.open(session, f"ws://127.0.0.1:{port}/api/native/ws", key, None)
+
+    assert KEY not in f"{caught.value} {caught.value!r}"
+
+
+async def test_without_a_context_a_wss_certificate_is_checked(
+    controller: FakeController,
+    session: aiohttp.ClientSession,
+    ca: Authority,
+    make_leaf: MakeLeaf,
+    server_context: ServerContext,
+) -> None:
+    await controller.stop()
+    await controller.start(port=controller.port, tls=server_context(make_leaf(ca.cert, ca.key)))
+
+    with pytest.raises(CertificateError):
+        await Connection.open(session, url(controller, "wss"), KEY, None)
     assert controller.connections == []
 
 

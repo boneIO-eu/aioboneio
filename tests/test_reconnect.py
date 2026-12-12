@@ -267,6 +267,21 @@ async def test_rate_limited_waits_as_told(
     assert (Disconnected, RateLimited, True) in told(heard)
 
 
+async def test_a_retry_after_that_is_no_wait_leaves_the_backoff(
+    controller: FakeController, client: Client, heard: Heard, attempts: Attempts
+) -> None:
+    controller.refuse = (429, "rate_limited", {"Retry-After": "inf"})
+
+    await controller.close(1011)
+    await attempts.until_failed(2)
+
+    assert (Disconnected, RateLimited, True) in told(heard)
+
+
+def test_a_retry_after_is_waited_for_an_hour_at_most() -> None:
+    assert aioboneio.client._delay(RateLimited(86400.0), 0) == 3600
+
+
 async def test_a_new_address_is_used_at_once(
     controller: FakeController, client: Client, heard: Heard, attempts: Attempts, monkeypatch: pytest.MonkeyPatch
 ) -> None:

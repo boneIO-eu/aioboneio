@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 import random
 import ssl
@@ -15,7 +16,7 @@ from typing import Any
 
 import aiohttp
 
-from .connection import Connection
+from .connection import SOCKET_PATH, Connection, _url
 from .errors import (
     BoneIOError,
     CertificateError,
@@ -62,6 +63,8 @@ _FINAL = (InvalidAuth, CertificateError, UnsupportedVersion)
 ROTATE_BEFORE = timedelta(days=30)
 # Seconds between checks of the key while a connection stays open; one also follows every snapshot.
 ROTATE_CHECK_SECONDS = 86400.0
+# The longest wait a controller's Retry-After is followed for.
+MAX_RETRY_AFTER_SECONDS = 3600.0
 
 
 def _now() -> datetime:
@@ -77,6 +80,10 @@ def _due(key: Key) -> bool:
 
 class Client:
     """One controller's areas, devices and entities, kept up to date from an open connection.
+
+    ``tls=None`` speaks plain ``ws://`` and is taken only for a host on the
+    loopback; for any other host, and for a host or port that is not one, the
+    constructor and ``set_address`` raise ``ValueError`` before anything is sent.
 
     Listeners are called synchronously, in the order they were added, with each
     ``Message``. ``connected`` is true from ``Connected`` until ``Disconnected``;
@@ -125,7 +132,8 @@ class Client:
         self._renewal: asyncio.Task[None] | None = None
         # How many times set_key was called; a renewal that sees it change was overtaken.
         self._key_changes = 0
-        self._host, self._port = host, port
+        self._port = port
+        self._url = self._address(host, port)
         self.set_key(key)
         self._on_new_key = on_new_key
         self._filter = list(entities) if entities is not None else None
@@ -172,10 +180,14 @@ class Client:
         return leave
 
     def set_address(self, host: str, port: int | None = None) -> None:
-        """Connect to ``host`` and ``port`` (the present one for ``None``) from now on, at once if running."""
-        self._host = host
-        if port is not None:
-            self._port = port
+        """Connect to ``host`` and ``port`` (the present one for ``None``) from now on, at once if running.
+
+        Raises:
+            ValueError: ``host`` and ``port`` are not an address, or need a TLS context the client was not given.
+        """
+        port = self._port if port is None else port
+        self._url = self._address(host, port)
+        self._port = port
         self._restart()
 
     def set_key(self, key: Key | str) -> None:
@@ -246,6 +258,13 @@ class Client:
         """Renew the key the connection was opened with and return the new one."""
         return await self._open().rotate_key()
 
+    def _address(self, host: str, port: int) -> str:
+        """The socket's URL at ``host`` and ``port``; without a TLS context only the loopback is taken."""
+        url = _url("ws" if self._tls is None else "wss", host, port, SOCKET_PATH)
+        if self._tls is None and not _loopback(url.host or ""):
+            raise ValueError("a boneIO Black controller needs a TLS context; tls=None is only for the loopback")
+        return str(url)
+
     def _open(self) -> Connection:
         if self._connection is None:
             raise NotConnected()
@@ -267,8 +286,7 @@ class Client:
             while self._running:
                 self._wake.clear()
                 try:
-                    url = f"{'ws' if self._tls is None else 'wss'}://{self._host}:{self._port}/api/native/ws"
-                    connection = await Connection.open(self._session, url, self._secret, self._tls)
+                    connection = await Connection.open(self._session, self._url, self._secret, self._tls)
                     if self._wake.is_set():
                         # The address or the key changed while it opened.
                         await connection.close()
@@ -475,8 +493,18 @@ def _delay(error: BoneIOError, failures: int) -> float:
         backoff = BACKOFF_SECONDS[min(failures, len(BACKOFF_SECONDS) - 1)]
     delay = backoff * random.uniform(0.8, 1.2)
     if isinstance(error, RateLimited) and error.retry_after is not None:
-        delay = max(delay, error.retry_after)
+        delay = max(delay, min(error.retry_after, MAX_RETRY_AFTER_SECONDS))
     return delay
+
+
+def _loopback(host: str) -> bool:
+    """Whether ``host`` is ``localhost`` or a loopback address."""
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def _refill[T](items: dict[str, T], new: Mapping[str, T]) -> None:

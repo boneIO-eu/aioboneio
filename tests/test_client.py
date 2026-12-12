@@ -109,6 +109,55 @@ async def test_it_goes_over_wss_with_the_secret_of_a_key(
     assert controller.connections == [KEY]
 
 
+@pytest.mark.parametrize("host", ["192.0.2.50", "controller.local", "2001:db8::50", "[2001:db8::50]", "0.0.0.0"])
+async def test_without_a_context_only_the_loopback_is_taken(
+    controller: FakeController, session: aiohttp.ClientSession, client: Client, host: str
+) -> None:
+    with pytest.raises(ValueError, match="needs a TLS context"):
+        Client(session, host, KEY, tls=None)
+    with pytest.raises(ValueError, match="needs a TLS context"):
+        client.set_address(host)
+
+    await client.start()
+    assert controller.connections == [KEY]
+
+
+@pytest.mark.parametrize("host", ["localhost", "127.0.0.1", "127.8.9.10", "::1", "[::1]"])
+async def test_without_a_context_the_loopback_is_taken(session: aiohttp.ClientSession, host: str) -> None:
+    Client(session, host, KEY, tls=None).set_address(host, 8444)
+
+
+@pytest.mark.parametrize(
+    ("host", "port"),
+    [("127.0.0.1/x", 8443), ("127.0.0.1:80", 8443), ("a b", 8443), ("", 8443), ("127.0.0.1", 70000)],
+)
+async def test_an_address_that_is_no_address_is_refused(
+    controller: FakeController, session: aiohttp.ClientSession, client: Client, ca: Authority, host: str, port: int
+) -> None:
+    with pytest.raises(ValueError):
+        Client(session, host, KEY, tls=pinned_context(ca.der), port=port)
+    with pytest.raises(ValueError):
+        Client(session, host, KEY, tls=None, port=port)
+    with pytest.raises(ValueError):
+        client.set_address(host, port)
+
+    await client.start()
+    assert controller.connections == [KEY]
+
+
+async def test_a_key_that_cannot_be_a_header_is_invalid_auth(
+    controller: FakeController, session: aiohttp.ClientSession, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = Client(session, "127.0.0.1", f"{KEY}\n", tls=None, port=controller.port)
+
+    with pytest.raises(InvalidAuth):
+        await client.start()
+
+    assert controller.connections == []
+    assert [record for record in caplog.records if record.exc_info is not None] == []
+    assert KEY not in caplog.text
+
+
 def picture(client: Client) -> dict[str, Any]:
     return {"areas": dict(client.areas), "devices": dict(client.devices), "entities": dict(client.entities)}
 

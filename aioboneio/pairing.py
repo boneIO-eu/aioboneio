@@ -14,8 +14,9 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 import aiohttp
+from yarl import URL
 
-from .connection import Connection, _retry_after
+from .connection import SOCKET_PATH, Connection, _retry_after, _url
 from .errors import (
     BoneIOError,
     CannotConnect,
@@ -68,8 +69,9 @@ async def fetch_pairing(
         CertificateError: The checked connection did not verify.
         NotEnabled, Forbidden, NotReady: The controller refused to pair.
         CannotConnect: Anything else.
+        ValueError: ``host`` and ``port`` are not an address; nothing was sent.
     """
-    url = f"https://{host}:{port}{PAIRING_PATH}"
+    url = _url("https", host, port, PAIRING_PATH)
     told = await _pairing_answer(session, url, False)
     der: bytes | None = None
     code: str | None = None
@@ -106,16 +108,16 @@ async def create_key(
         CertificateError: The controller's certificate no longer checks.
         ProtocolError: An answer of the wrong shape.
         BoneIOError: Any other refusal; CannotConnect when it could not be asked.
+        ValueError: ``host`` and ``port`` are not an address; nothing was sent.
     """
-    base = f"https://{host}:{port}"
-    login = await _post(session, base, "/api/login", offer.tls, json={"username": username, "password": password})
+    login_url, keys_url = _url("https", host, port, "/api/login"), _url("https", host, port, "/api/api-keys")
+    login = await _post(session, login_url, offer.tls, json={"username": username, "password": password})
     token = login.get("token")
     if not isinstance(token, str):
         raise ProtocolError("the login answer has no token")
     made = await _post(
         session,
-        base,
-        "/api/api-keys",
+        keys_url,
         offer.tls,
         json={"name": name, "scope": "integration", "days": 365},
         headers={"Authorization": f"Bearer {token}"},
@@ -130,14 +132,14 @@ async def exchange_key(
 
     The pasted key keeps working until the new one is first used.
     """
-    connection = await Connection.open(session, f"wss://{host}:{port}/api/native/ws", key, offer.tls)
+    connection = await Connection.open(session, str(_url("wss", host, port, SOCKET_PATH)), key, offer.tls)
     try:
         return connection.hello, await connection.rotate_key()
     finally:
         await connection.close()
 
 
-async def _pairing_answer(session: aiohttp.ClientSession, url: str, tls: ssl.SSLContext | Literal[False]) -> Any:
+async def _pairing_answer(session: aiohttp.ClientSession, url: URL, tls: ssl.SSLContext | Literal[False]) -> Any:
     """The pairing answer, of the documented shape; ``tls=False`` does not check the certificate."""
     status, answer, _ = await _request(session, "GET", url, tls)
     if status == 404:
@@ -161,11 +163,9 @@ async def _pairing_answer(session: aiohttp.ClientSession, url: str, tls: ssl.SSL
     return answer
 
 
-async def _post(
-    session: aiohttp.ClientSession, base: str, path: str, tls: ssl.SSLContext, **kwargs: Any
-) -> dict[str, Any]:
-    """The JSON object ``path`` answers with 200; every other status is the error it stands for."""
-    status, answer, headers = await _request(session, "POST", base + path, tls, **kwargs)
+async def _post(session: aiohttp.ClientSession, url: URL, tls: ssl.SSLContext, **kwargs: Any) -> dict[str, Any]:
+    """The JSON object ``url`` answers with 200; every other status is the error it stands for."""
+    status, answer, headers = await _request(session, "POST", url, tls, **kwargs)
     if status == 200:
         if not isinstance(answer, dict):
             raise ProtocolError("the answer is not a JSON object")
@@ -177,13 +177,13 @@ async def _post(
     if status == 429:
         raise RateLimited(_retry_after(headers))
     # The body is left out: it may echo what was sent.
-    raise BoneIOError(f"{path} answered HTTP {status}")
+    raise BoneIOError(f"{url.path} answered HTTP {status}")
 
 
 async def _request(
     session: aiohttp.ClientSession,
     method: str,
-    url: str,
+    url: URL,
     tls: ssl.SSLContext | Literal[False],
     *,
     headers: Mapping[str, str] | None = None,
@@ -203,6 +203,8 @@ async def _request(
                 url,
                 ssl=tls,
                 allow_redirects=False,
+                # The status is read here, whatever the caller's session was made with.
+                raise_for_status=False,
                 auto_decompress=False,
                 headers={"Accept-Encoding": "identity", **(headers or {})},
                 **kwargs,
