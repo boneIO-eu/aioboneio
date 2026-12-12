@@ -311,6 +311,56 @@ async def test_a_pasted_key_is_exchanged(controller: FakeController, session: ai
             await Connection.open(session, f"wss://{HOST}:{controller.port}/api/native/ws", KEY, offer.tls)
 
 
+async def offer_before_the_authority_changed(
+    session: aiohttp.ClientSession,
+    controller: FakeController,
+    other_ca: Authority,
+    leaf: tuple[bytes, bytes],
+    server_context: ServerContext,
+) -> PairingOffer:
+    """The offer of ``controller``, which then serves ``leaf`` from ``other_ca`` on the same port."""
+    async with asyncio.timeout(5):
+        offer = await fetch_pairing(session, HOST, controller.port)
+    await controller.stop()
+    await controller.start(controller.port, server_context(leaf), authority=other_ca.pem)
+    return offer
+
+
+async def test_no_password_goes_once_the_authority_changed(
+    controller: FakeController,
+    session: aiohttp.ClientSession,
+    other_ca: Authority,
+    make_leaf: MakeLeaf,
+    server_context: ServerContext,
+) -> None:
+    leaf = make_leaf(other_ca.cert, other_ca.key)
+    offer = await offer_before_the_authority_changed(session, controller, other_ca, leaf, server_context)
+
+    with pytest.raises(CertificateError):
+        async with asyncio.timeout(5):
+            await create_key(session, HOST, controller.port, offer, "admin", PASSWORD, name="Home Assistant")
+
+    assert controller.logins == 0
+    assert controller.key_requests == []
+
+
+async def test_no_pasted_key_goes_once_the_authority_changed(
+    controller: FakeController,
+    session: aiohttp.ClientSession,
+    other_ca: Authority,
+    make_leaf: MakeLeaf,
+    server_context: ServerContext,
+) -> None:
+    leaf = make_leaf(other_ca.cert, other_ca.key)
+    offer = await offer_before_the_authority_changed(session, controller, other_ca, leaf, server_context)
+
+    with pytest.raises(CertificateError):
+        async with asyncio.timeout(5):
+            await exchange_key(session, HOST, controller.port, offer, KEY)
+
+    assert controller.connections == []
+
+
 def _chain(error: BaseException | None) -> list[BaseException]:
     """The error and every error it was raised from or while handling."""
     chain = []
