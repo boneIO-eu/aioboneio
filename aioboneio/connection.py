@@ -87,12 +87,16 @@ class Connection:
                     await ws.close()
                     raise
         except aiohttp.WSServerHandshakeError as err:
-            raise _refusal(err) from err
+            failure: BoneIOError = _refusal(err)
         except aiohttp.ClientConnectorCertificateError as err:
-            raise CertificateError(str(err)) from err
+            failure = CertificateError(str(err))
         except (aiohttp.ClientError, TimeoutError, OSError) as err:
-            raise CannotConnect(str(err) or "the controller did not answer in time") from err
-        return cls(ws, hello)
+            failure = CannotConnect(str(err) or "the controller did not answer in time")
+        else:
+            return cls(ws, hello)
+        # Raised out here, so it keeps no reference to aiohttp's error: its repr shows the request's headers, the key's
+        # among them.
+        raise failure
 
     async def subscribe(self, entities: Sequence[str] | None = None, *, timeout: float = 30.0) -> Snapshot:
         """Start or restart the stream, only for ``entities`` when given, and return its snapshot."""
@@ -256,10 +260,13 @@ def _refusal(err: aiohttp.WSServerHandshakeError) -> BoneIOError:
     if err.status == 403:
         return Forbidden()
     if err.status == 429:
-        header = err.headers.get("Retry-After", "") if err.headers is not None else ""
-        try:
-            retry_after: float | None = float(header)
-        except ValueError:
-            retry_after = None
-        return RateLimited(retry_after)
+        return RateLimited(_retry_after(err.headers))
     return CannotConnect(f"the controller refused the connection with HTTP {err.status}")
+
+
+def _retry_after(headers: Mapping[str, str] | None) -> float | None:
+    """The seconds of a ``Retry-After`` header, when it holds a number."""
+    try:
+        return float(headers.get("Retry-After", "")) if headers is not None else None
+    except ValueError:
+        return None

@@ -50,6 +50,7 @@ from .models import (
     ValveState,
     WaterHeaterState,
 )
+from .pairing import PairingOffer, create_key, exchange_key, fetch_pairing
 from .trust import authority, comparison_code, pinned_context
 
 __version__ = "0.1.0"
@@ -90,6 +91,7 @@ __all__ = [
     "NotReady",
     "NumberState",
     "PairingError",
+    "PairingOffer",
     "ProtocolError",
     "RateLimited",
     "SelectState",
@@ -104,5 +106,8 @@ __all__ = [
     "WaterHeaterState",
     "authority",
     "comparison_code",
+    "create_key",
+    "exchange_key",
+    "fetch_pairing",
     "pinned_context",
 ]

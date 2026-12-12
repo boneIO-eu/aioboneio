@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import secrets
 import ssl
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -9,7 +10,10 @@ from typing import Any
 from aiohttp import WSMsgType, web
 from conftest import load_examples, load_labelled
 
+from aioboneio import comparison_code
+
 KEY = "boneio_pat_test_key"
+PASSWORD = "fake-admin-password-4b1d"
 
 
 class FakeController:
@@ -26,6 +30,17 @@ class FakeController:
     ``received`` holds every client message and ``heard`` is set at each one; ``connections``,
     ``authorizations`` and ``query_strings`` hold the key, the ``Authorization``
     header and the query string of every accepted connection, in order.
+
+    Over HTTP it serves pairing: ``pairing`` answers ``GET /api/native/pairing``
+    (built from the authority given to ``start``), ``pairing_second`` the second
+    such request instead, when set. ``POST /api/login`` takes the user names and
+    passwords of ``accounts``, counts every request in ``logins`` and gives a token
+    that goes into ``tokens``; ``POST /api/api-keys`` wants such a token, records its
+    body in ``key_requests`` and makes a key valid for ``key_days``. ``route_refusals``
+    maps any of the three paths to ``(status, body, headers)`` sent instead.
+
+    A ``rotate_key`` adds the new key to ``keys``; the key it renews is dropped when
+    the new one first opens a connection.
     """
 
     def __init__(self) -> None:
@@ -50,12 +65,30 @@ class FakeController:
         self.idle = asyncio.Event()
         self.idle.set()
         self._runner: web.AppRunner | None = None
+        self.pairing: dict[str, Any] = load_labelled()["pairing"]
+        self.pairing_second: dict[str, Any] | None = None
+        self.accounts: dict[str, str] = {"admin": PASSWORD}
+        self.logins = 0
+        self.tokens: dict[str, str] = {}
+        self.key_requests: list[dict[str, Any]] = []
+        self.key_days = 365
+        self.route_refusals: dict[str, tuple[int, dict[str, Any], dict[str, str]]] = {}
         self._rotated = load_labelled()["rotate_key-result"]
         self._held: list[dict[str, Any]] = []
+        self._pairing_requests = 0
+        # New key -> the key it renews, which stops working when the new one is first used.
+        self._renews: dict[str, str] = {}
 
-    async def start(self, port: int = 0, tls: ssl.SSLContext | None = None) -> None:
+    async def start(self, port: int = 0, tls: ssl.SSLContext | None = None, *, authority: str | None = None) -> None:
+        """Listen on ``port``, over TLS with ``tls``; ``authority`` is the PEM ``pairing`` names."""
+        if authority is not None:
+            der = ssl.PEM_cert_to_DER_cert(authority)
+            self.pairing = {"trust": "pinned", "ca": authority, "code": comparison_code(der)}
         app = web.Application()
         app.router.add_get("/api/native/ws", self._socket)
+        app.router.add_get("/api/native/pairing", self._pairing)
+        app.router.add_post("/api/login", self._login)
+        app.router.add_post("/api/api-keys", self._api_keys)
         # Without shutdown_timeout=0, cleanup() waits 60 s for open connections.
         self._runner = web.AppRunner(app, shutdown_timeout=0)
         await self._runner.setup()
@@ -96,6 +129,8 @@ class FakeController:
         expires = self.keys.get(key) if authorization.startswith("Bearer ") else None
         if expires is None or expires <= datetime.now(UTC):
             return _refusal(401, "api_key_invalid", {})
+        if key in self._renews:
+            self.keys.pop(self._renews.pop(key), None)
 
         ws = web.WebSocketResponse(autoping=not self.deaf)
         await ws.prepare(request)
@@ -113,14 +148,14 @@ class FakeController:
                     continue
                 if message.type is not WSMsgType.TEXT:
                     break
-                await self._answer(ws, json.loads(message.data))
+                await self._answer(ws, key, json.loads(message.data))
         finally:
             del self.sockets[ws]
             if not self.sockets:
                 self.idle.set()
         return ws
 
-    async def _answer(self, ws: web.WebSocketResponse, message: dict[str, Any]) -> None:
+    async def _answer(self, ws: web.WebSocketResponse, key: str, message: dict[str, Any]) -> None:
         self.received.append(message)
         self.heard.set()
         if message.get("type") == "subscribe":
@@ -134,6 +169,10 @@ class FakeController:
             error = self.errors.get(message.get("command", ""))
             if error is None and message.get("type") == "rotate_key":
                 answer = {**self._rotated, "id": message["id"]}
+                new = answer["key"]["secret"]
+                self.keys[new] = datetime.now(UTC) + timedelta(days=self.key_days)
+                if new != key:
+                    self._renews[new] = key
             else:
                 answer = {"type": "result", "id": message["id"], "ok": error is None}
             if error is not None:
@@ -143,6 +182,56 @@ class FakeController:
                 for held in reversed(self._held):
                     await ws.send_json(held)
                 self._held.clear()
+
+    async def _pairing(self, request: web.Request) -> web.Response:
+        if refused := self._refused(request):
+            return refused
+        self._pairing_requests += 1
+        second = self._pairing_requests == 2 and self.pairing_second is not None
+        return web.json_response(self.pairing_second if second else self.pairing)
+
+    async def _login(self, request: web.Request) -> web.Response:
+        self.logins += 1
+        if refused := self._refused(request):
+            return refused
+        body = await request.json()
+        username = body.get("username")
+        if username not in self.accounts or self.accounts[username] != body.get("password"):
+            return web.json_response({"detail": "Invalid credentials"}, status=401)
+        token = f"fake-token-{secrets.token_hex(8)}"
+        self.tokens[token] = username
+        return web.json_response({"token": token, "role": "admin", "username": username})
+
+    async def _api_keys(self, request: web.Request) -> web.Response:
+        if refused := self._refused(request):
+            return refused
+        owner = self.tokens.get(request.headers.get("Authorization", "").removeprefix("Bearer "))
+        if owner is None:
+            return web.json_response({"detail": "Not authenticated"}, status=401)
+        body = await request.json()
+        self.key_requests.append(body)
+        now = datetime.now(UTC)
+        expires = now + timedelta(days=self.key_days)
+        secret = f"boneio_pat_{secrets.token_urlsafe(24)}"
+        self.keys[secret] = expires
+        key = {
+            "id": secrets.token_hex(4),
+            "name": body["name"],
+            "owner": owner,
+            "scope": body["scope"],
+            "created_at": now.isoformat(),
+            "expires_at": expires.isoformat(),
+            "last_used": "",
+            "last_ip": "",
+            "last_agent": "",
+        }
+        return web.json_response({"key": key, "secret": secret})
+
+    def _refused(self, request: web.Request) -> web.Response | None:
+        if request.path not in self.route_refusals:
+            return None
+        status, body, headers = self.route_refusals[request.path]
+        return web.json_response(body, status=status, headers=headers)
 
 
 def _refusal(status: int, code: str, headers: dict[str, str]) -> web.Response:

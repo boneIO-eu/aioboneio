@@ -108,13 +108,37 @@ def _certificate(
 
 @pytest.fixture(scope="session")
 def make_ca() -> MakeCa:
-    """``make_ca(name)`` is a new self-signed certificate authority named ``name`` and its key."""
+    """``make_ca(name)`` is a new self-signed certificate authority named ``name`` and its key.
+
+    It and its leaves carry the extensions the strict check of ``ssl.create_default_context`` wants.
+    """
 
     def make(name: str) -> tuple[x509.Certificate, ec.EllipticCurvePrivateKey]:
         key = ec.generate_private_key(ec.SECP256R1())
         subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
         cert = _certificate(
-            subject, subject, key.public_key(), key, [(x509.BasicConstraints(ca=True, path_length=None), True)]
+            subject,
+            subject,
+            key.public_key(),
+            key,
+            [
+                (x509.BasicConstraints(ca=True, path_length=None), True),
+                (x509.SubjectKeyIdentifier.from_public_key(key.public_key()), False),
+                (
+                    x509.KeyUsage(
+                        digital_signature=False,
+                        content_commitment=False,
+                        key_encipherment=False,
+                        data_encipherment=False,
+                        key_agreement=False,
+                        key_cert_sign=True,
+                        crl_sign=True,
+                        encipher_only=False,
+                        decipher_only=False,
+                    ),
+                    True,
+                ),
+            ],
         )
         return cert, key
 
@@ -136,7 +160,11 @@ def make_leaf() -> MakeLeaf:
             ca.subject,
             key.public_key(),
             ca_key,
-            [(x509.BasicConstraints(ca=False, path_length=None), True), (names, False)],
+            [
+                (x509.BasicConstraints(ca=False, path_length=None), True),
+                (names, False),
+                (x509.AuthorityKeyIdentifier.from_issuer_public_key(ca.public_key()), False),
+            ],
         )
         key_pem = key.private_bytes(
             serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
