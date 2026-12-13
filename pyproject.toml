@@ -21,6 +21,9 @@ classifiers = [
 
 [project.urls]
 Homepage = "https://github.com/boneIO-eu/aioboneio"
+Source = "https://github.com/boneIO-eu/aioboneio"
+Issues = "https://github.com/boneIO-eu/aioboneio/issues"
+Changelog = "https://github.com/boneIO-eu/aioboneio/blob/main/CHANGELOG.md"
 Protocol = "https://github.com/boneIO-eu/aioboneio/blob/main/tests/protocol/NATIVE_API.md"
 
 [project.optional-dependencies]
