@@ -416,8 +416,20 @@ class ControllerReady:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class Cause:
+    """What started a state change; a ``kind`` this library does not know passes through."""
+
+    kind: str
+    seq: int | None = None
+    id: str | None = None
+    name: str | None = None
+    event_type: str | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class StateChanged:
     entity: Entity
+    cause: Cause | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -425,6 +437,7 @@ class EventFired:
     entity_id: str
     event_type: str
     attributes: Mapping[str, Any]
+    seq: int | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

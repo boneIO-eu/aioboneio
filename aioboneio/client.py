@@ -31,6 +31,7 @@ from .errors import (
 from .models import (
     Area,
     AreasChanged,
+    Cause,
     Connected,
     ControllerReady,
     Device,
@@ -463,7 +464,7 @@ class Client:
             if old is None:
                 return None
             entity = self._entities[entity_id] = replace(old, state=state, available=available)
-            return StateChanged(entity=entity)
+            return StateChanged(entity=entity, cause=_cause(message.get("cause")))
         if kind == "event":
             attributes = message.get("attributes")
             if attributes is None:
@@ -471,7 +472,10 @@ class Client:
             elif not isinstance(attributes, Mapping):
                 raise ProtocolError("field 'attributes' is not an object")
             return EventFired(
-                entity_id=_str(message, "entity"), event_type=_str(message, "event_type"), attributes=attributes
+                entity_id=_str(message, "entity"),
+                event_type=_str(message, "event_type"),
+                attributes=attributes,
+                seq=_int(message.get("seq")),
             )
         if kind in ("entity_added", "entity_updated"):
             entity = Entity.from_dict(_value(message, "entity"))
@@ -532,6 +536,27 @@ def _loopback(host: str) -> bool:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
+
+
+def _int(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _text(value: Any) -> str | None:
+    return value if isinstance(value, str) else None
+
+
+def _cause(value: Any) -> Cause | None:
+    """The cause of a state change, or ``None`` when it is absent or unreadable."""
+    if not isinstance(value, Mapping) or not isinstance(value.get("kind"), str):
+        return None
+    return Cause(
+        kind=value["kind"],
+        seq=_int(value.get("seq")),
+        id=_text(value.get("id")),
+        name=_text(value.get("name")),
+        event_type=_text(value.get("event_type")),
+    )
 
 
 def _refill[T](items: dict[str, T], new: Mapping[str, T]) -> None:

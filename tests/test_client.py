@@ -12,6 +12,7 @@ import aioboneio
 from aioboneio import (
     AreasChanged,
     CannotConnect,
+    Cause,
     Client,
     Connected,
     ControllerReady,
@@ -524,3 +525,45 @@ def test_the_package_offers_the_client_not_its_parts() -> None:
     assert {"Client", "PROTOCOL_VERSION"} <= set(aioboneio.__all__)
     assert {"Connection", "Snapshot"} & set(aioboneio.__all__) == set()
     assert not hasattr(aioboneio, "Connection") and not hasattr(aioboneio, "Snapshot")
+
+
+async def test_a_state_carries_its_cause(
+    controller: FakeController,
+    client: Client,
+    heard: Heard,
+    examples: dict[str, dict[str, Any]],
+    labelled: dict[str, dict[str, Any]],
+) -> None:
+    state = examples["state"]
+    caused = {**labelled["state-caused"], "entity": state["entity"]}
+    bad_causes: list[Any] = ["input", 3, {}, {"kind": 5, "seq": 1}, None]
+
+    await controller.send(state)
+    await controller.send(caused)
+    await controller.send({**state, "cause": {"kind": "future", "seq": True, "id": 7, "extra": 1}})
+    for bad in bad_causes:
+        await controller.send({**state, "state": {"position": 50}, "cause": bad})
+
+    events = [await heard.next() for _ in range(3 + len(bad_causes))]
+    assert [e.cause for e in events if isinstance(e, StateChanged)] == [
+        None,
+        Cause(kind="input", seq=17, id="in1", name="Kitchen button", event_type="single"),
+        Cause(kind="future"),
+        *[None] * len(bad_causes),
+    ]
+    assert client.entities[state["entity"]].state == {"position": 50}
+
+
+async def test_an_event_carries_its_sequence_number(
+    controller: FakeController,
+    client: Client,
+    heard: Heard,
+    examples: dict[str, dict[str, Any]],
+    labelled: dict[str, dict[str, Any]],
+) -> None:
+    await controller.send(labelled["event-caused"])
+    await controller.send(examples["event"])
+    await controller.send({**examples["event"], "seq": True})
+    await controller.send({**examples["event"], "seq": "17"})
+
+    assert [(await heard.next()).seq for _ in range(4)] == [17, None, None, None]  # type: ignore[attr-defined]

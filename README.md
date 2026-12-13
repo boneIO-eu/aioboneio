@@ -110,10 +110,15 @@ messages are:
 | `Connected(hello)` | a connection is open; the picture follows |
 | `SnapshotLoaded()` | every area, device and entity is loaded, replacing what was there |
 | `ControllerReady()` | the controller finished starting; until then entities may still be added |
-| `StateChanged(entity)` | an entity's `state` or `available` changed |
-| `EventFired(entity_id, event_type, attributes)` | an `event` entity fired |
+| `StateChanged(entity, cause)` | an entity's `state` or `available` changed |
+| `EventFired(entity_id, event_type, attributes, seq)` | an `event` entity fired |
 | `EntityAdded`, `EntityUpdated`, `EntityRemoved`, `DeviceUpdated`, `AreasChanged` | the picture changed |
 | `Disconnected(error, retrying)` | the connection is gone |
+
+A newer controller says what started a state change: `StateChanged.cause` is a `Cause(kind, seq, id, name, event_type)`
+(`kind` is for example `input`, `api`, `panel`, `schedule`; a kind this library does not know passes through). An
+input event carries the same `seq` as the states it caused, and `EventFired.seq` is that number. Against a controller
+that sends neither, both are `None`.
 
 `start()` raises when its first connection fails, and leaves the client stopped. After that the client connects
 again by itself. `Disconnected(retrying=True)` means it is reconnecting, and `areas`, `devices` and `entities` are
