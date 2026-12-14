@@ -257,3 +257,13 @@ async def test_a_bad_code_sends_nothing(
         await pair_with_code(session, offer, "NOT-A-CODE", name="HA")
 
     assert controller.pair_requests == []
+
+
+@pytest.mark.parametrize("proof", ["pröof-ünïcode", "not base64!!", "", "A" * 100_000])
+async def test_a_proof_that_is_not_base64url_is_no_key(
+    proof: str, controller: FakeController, session: aiohttp.ClientSession, offer: PairingOffer
+) -> None:
+    controller.route_refusals["/api/native/pair"] = (200, {"key": {}, "secret": "s", "proof": proof}, {})
+
+    with pytest.raises(PairingError):
+        await pair_with_code(session, offer, CODE, name="HA")

@@ -205,7 +205,8 @@ async def pair_with_code(session: aiohttp.ClientSession, offer: PairingOffer, co
         raise ProtocolError("the pairing answer is not of the documented shape")
     secret: str = answer["secret"]
     expected = _hmac(k, b"controller" + binding + nonce + hashlib.sha256(secret.encode()).digest())
-    if not hmac.compare_digest(_b64(expected), answer["proof"]):
+    # Bytes, not str: compare_digest raises TypeError on a non-ASCII str.
+    if not answer["proof"].isascii() or not hmac.compare_digest(_b64(expected).encode(), answer["proof"].encode()):
         raise PairingError("the controller did not prove it knows the pairing code")
     return Key.from_dict(answer)
 
