@@ -180,7 +180,7 @@ class FakeController:
                 await ws.send_json(before)
             await ws.send_json(self.snapshot)
         elif "id" in message and not self.silent:
-            error = self.errors.get(message.get("command", ""))
+            error = self.errors.get(message.get("command") or message.get("type", ""))
             if error is None and message.get("type") == "rotate_key":
                 answer = {**self._rotated, "id": message["id"], "key": self._renew(key)}
                 if self.lose_renewals:

@@ -22,6 +22,7 @@ from .errors import (
     Forbidden,
     InvalidAuth,
     NotConnected,
+    NotPermitted,
     ProtocolError,
     RateLimited,
     UnsupportedVersion,
@@ -127,7 +128,8 @@ class Connection:
     async def request(self, message: Mapping[str, Any], *, timeout: float = 10.0) -> dict[str, Any]:
         """Send ``message`` with a new ``id`` and return the ``result`` with that ``id``.
 
-        ``ok: false`` raises ``CommandError``; no answer within ``timeout`` raises ``CannotConnect``.
+        ``ok: false`` raises ``CommandError``, ``NotPermitted`` for the error ``not_permitted``;
+        no answer within ``timeout`` raises ``CannotConnect``.
         """
         request_id = next(self._ids)
         answer = asyncio.get_running_loop().create_future()
@@ -145,6 +147,8 @@ class Connection:
             if answer.done() and not answer.cancelled():
                 answer.exception()
         if result.get("ok") is not True:
+            if result.get("error") == "not_permitted":
+                raise NotPermitted
             raise CommandError(str(result.get("error")))
         return result
 
@@ -158,6 +162,10 @@ class Connection:
     async def set_area(self, device_id: str, area_name: str | None) -> None:
         """Put a device in the area named ``area_name``, or in none for ``None``."""
         await self.request({"type": "set_area", "device": device_id, "area_name": area_name})
+
+    async def rename(self, device_id: str, name: str) -> None:
+        """Give the device ``device_id`` the name ``name``. Sent as is: an old controller closes the socket on it."""
+        await self.request({"type": "rename", "device": device_id, "name": name})
 
     async def rename_area(self, area_name: str, new_name: str) -> None:
         """Give the area named ``area_name`` the name ``new_name``; it keeps its id and its devices."""

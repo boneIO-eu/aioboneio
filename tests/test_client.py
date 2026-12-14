@@ -567,3 +567,82 @@ async def test_an_event_carries_its_sequence_number(
     await controller.send({**examples["event"], "seq": "17"})
 
     assert [(await heard.next()).seq for _ in range(4)] == [17, None, None, None]  # type: ignore[attr-defined]
+
+
+ALL = {"control": True, "system": True, "areas": True, "area_names": True, "names": True}
+OLD = {"control": True, "system": True, "areas": True, "area_names": True, "names": False}
+
+
+async def test_permissions_come_from_hello(controller: FakeController, client: Client) -> None:
+    controller.hello = {**controller.hello, "permissions": {**ALL, "system": False}}
+    await client.start()
+
+    assert client.permissions == {**ALL, "system": False}
+    assert client.hello is not None
+    assert client.hello.permissions == client.permissions
+
+
+async def test_permissions_default_to_an_old_controllers(controller: FakeController, client: Client) -> None:
+    await client.start()
+
+    assert client.hello is not None
+    assert client.hello.permissions is None
+    assert client.permissions == OLD
+
+
+async def test_a_permissions_message_updates_them_and_is_told(
+    controller: FakeController, client: Client, heard: Heard
+) -> None:
+    await controller.send({"type": "permissions", "permissions": ALL})
+
+    event = await heard.until(aioboneio.PermissionsChanged)
+
+    assert event == aioboneio.PermissionsChanged(permissions=ALL)
+    assert client.permissions == ALL
+    client.permissions["names"] = False
+    assert client.permissions == ALL
+
+
+async def test_rename_is_sent_when_names_is_granted(controller: FakeController, client: Client) -> None:
+    controller.hello = {**controller.hello, "permissions": ALL}
+    await client.start()
+
+    await client.rename("blk_test01_output_out1", "Hall light")
+
+    sent = controller.received[-1]
+    assert {k: v for k, v in sent.items() if k != "id"} == {
+        "type": "rename",
+        "device": "blk_test01_output_out1",
+        "name": "Hall light",
+    }
+
+
+@pytest.mark.parametrize("permissions", [None, {**ALL, "names": False}])
+async def test_rename_is_refused_without_sending(
+    controller: FakeController, client: Client, permissions: dict[str, bool] | None
+) -> None:
+    if permissions is not None:
+        controller.hello = {**controller.hello, "permissions": permissions}
+    await client.start()
+    before = len(controller.received)
+
+    with pytest.raises(aioboneio.RenameNotPermitted):
+        await client.rename("blk_test01_output_out1", "Hall light")
+
+    assert len(controller.received) == before
+
+
+async def test_not_permitted_is_a_command_error_for_every_request(controller: FakeController, client: Client) -> None:
+    controller.hello = {**controller.hello, "permissions": ALL}
+    controller.errors = {"rename": "not_permitted", "set_area": "not_permitted", "open": "not_permitted"}
+    await client.start()
+
+    for call in (
+        lambda: client.rename("blk_test01_output_out1", "x"),
+        lambda: client.set_area("blk_test01_output_out1", "Kitchen"),
+        lambda: client.command("boneio_blk_test01_coverc2", "open"),
+    ):
+        with pytest.raises(aioboneio.NotPermitted) as caught:
+            await call()
+        assert isinstance(caught.value, aioboneio.CommandError)
+        assert caught.value.code == "not_permitted"

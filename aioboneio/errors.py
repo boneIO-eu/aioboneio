@@ -84,6 +84,17 @@ class CommandError(BoneIOError):
         super().__init__(f"command failed: {code}")
 
 
+class NotPermitted(CommandError):
+    """The controller refused a request because this client's permissions do not cover it (``not_permitted``)."""
+
+    def __init__(self) -> None:
+        super().__init__("not_permitted")
+
+
+class RenameNotPermitted(BoneIOError):
+    """``rename`` was not sent: the controller did not grant ``names``, or is too old to know the request."""
+
+
 class NotConnected(BoneIOError):
     """There is no connection, or it closed; ``code`` is the WebSocket close code, when there was one."""
 

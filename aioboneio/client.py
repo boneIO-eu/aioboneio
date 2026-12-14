@@ -26,9 +26,11 @@ from .errors import (
     NotConnected,
     ProtocolError,
     RateLimited,
+    RenameNotPermitted,
     UnsupportedVersion,
 )
 from .models import (
+    DEFAULT_PERMISSIONS,
     Area,
     AreasChanged,
     Cause,
@@ -45,6 +47,7 @@ from .models import (
     Hello,
     Key,
     Message,
+    PermissionsChanged,
     SnapshotLoaded,
     StateChanged,
     _bool,
@@ -52,6 +55,7 @@ from .models import (
     _str,
     _utc,
     _value,
+    parse_permissions,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -153,6 +157,7 @@ class Client:
         self._connection: Connection | None = None
         self._ready = False
         self.hello: Hello | None = None
+        self._permissions: dict[str, bool] = dict(DEFAULT_PERMISSIONS)
         self._areas: dict[str, Area] = {}
         self._devices: dict[str, Device] = {}
         self._entities: dict[str, Entity] = {}
@@ -160,6 +165,11 @@ class Client:
         self._areas_view = MappingProxyType(self._areas)
         self._devices_view = MappingProxyType(self._devices)
         self._entities_view = MappingProxyType(self._entities)
+
+    @property
+    def permissions(self) -> dict[str, bool]:
+        """What the controller lets this client do, as a copy; the old-controller default until ``hello`` says."""
+        return dict(self._permissions)
 
     @property
     def areas(self) -> Mapping[str, Area]:
@@ -262,6 +272,17 @@ class Client:
         """Put a device in the area named ``area_name``, or in none for ``None``."""
         await self._open().set_area(device_id, area_name)
 
+    async def rename(self, device_id: str, name: str) -> None:
+        """Give a device the name ``name``.
+
+        Raises:
+            RenameNotPermitted: nothing was sent, because ``permissions["names"]`` is false (an old controller's
+                is, as it closes the connection on a request it does not know).
+        """
+        if not self._permissions["names"]:
+            raise RenameNotPermitted("the controller does not let this client rename devices")
+        await self._open().rename(device_id, name)
+
     async def rename_area(self, area_name: str, new_name: str) -> None:
         """Give the area named ``area_name`` the name ``new_name``."""
         await self._open().rename_area(area_name, new_name)
@@ -306,6 +327,7 @@ class Client:
                         continue
                     self._connection = connection
                     self.hello = connection.hello
+                    self._permissions = dict(connection.hello.permissions or DEFAULT_PERMISSIONS)
                     self._ready = connection.hello.ready
                     self._told = None
                     self._tell(Connected(hello=connection.hello))
@@ -499,6 +521,9 @@ class Client:
             areas = tuple(Area.from_dict(item) for item in _list(message, "areas"))
             _refill(self._areas, {area.id: area for area in areas})
             return AreasChanged(areas=areas)
+        if kind == "permissions":
+            self._permissions = parse_permissions(_value(message, "permissions"))
+            return PermissionsChanged(permissions=dict(self._permissions))
         if kind == "ready":
             self._ready = True
             return ControllerReady()

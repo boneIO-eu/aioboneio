@@ -6,6 +6,7 @@ import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
 from datetime import UTC, datetime
+from types import MappingProxyType
 from typing import Any, Self, TypedDict
 
 from .errors import BoneIOError, ProtocolError
@@ -98,6 +99,24 @@ def _list(data: Mapping[str, Any], key: str) -> list[Any]:
     return value
 
 
+PERMISSION_NAMES = ("control", "system", "areas", "area_names", "names")
+# What a controller that sends no permissions allows; it does not know ``rename``.
+DEFAULT_PERMISSIONS: Mapping[str, bool] = MappingProxyType(
+    {"control": True, "system": True, "areas": True, "area_names": True, "names": False}
+)
+
+
+def parse_permissions(value: Any) -> dict[str, bool]:
+    """The five permissions of a ``hello`` or ``permissions`` message; a name left out reads as ``False``.
+
+    Raises:
+        ProtocolError: ``value`` is not an object, or a permission is not a boolean.
+    """
+    if not isinstance(value, Mapping):
+        raise _wrong("permissions", "an object")
+    return {name: _bool(value, name, False) for name in PERMISSION_NAMES}
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Hello:
     """The first message of every connection: who the controller is and which versions it serves."""
@@ -110,10 +129,14 @@ class Hello:
     device_type: str
     app_version: str
     ready: bool
+    # ``None`` when the controller sent none: an old controller, which closes the socket on a ``rename``.
+    permissions: Mapping[str, bool] | None = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Self:
+        permissions = data.get("permissions")
         return cls(
+            permissions=None if permissions is None else parse_permissions(permissions),
             version=_int(data, "version"),
             min_version=_int(data, "min_version"),
             serial=_str(data, "serial"),
@@ -465,6 +488,11 @@ class AreasChanged:
     areas: tuple[Area, ...]
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PermissionsChanged:
+    permissions: Mapping[str, bool]
+
+
 type Message = (
     Connected
     | Disconnected
@@ -477,4 +505,5 @@ type Message = (
     | EntityRemoved
     | DeviceUpdated
     | AreasChanged
+    | PermissionsChanged
 )

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.0
+
+- Permissions: the controller's `hello` may carry `permissions` (`control`,
+  `system`, `areas`, `area_names`, `names`). `Client.permissions` returns them;
+  a controller that sends none is read as `control`, `system`, `areas` and
+  `area_names` allowed, `names` not. The controller's `permissions` message
+  updates them and is told to listeners as `PermissionsChanged`.
+- `Client.rename(device_id, name)` renames a device. It raises
+  `RenameNotPermitted` without sending anything when `names` is not granted,
+  because an old controller closes the connection on a request it does not know.
+- `NotPermitted`, a `CommandError`, is raised for the error `not_permitted` of
+  any request; `except CommandError` still catches it.
+
 ## 0.2.0
 
 - Pairing with a code: `pair_with_code(session, offer, code, *, name)` makes

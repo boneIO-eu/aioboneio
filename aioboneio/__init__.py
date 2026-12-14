@@ -12,11 +12,13 @@ from .errors import (
     NoPairingCode,
     NotConnected,
     NotEnabled,
+    NotPermitted,
     NotReady,
     PairingError,
     PairingNotSupported,
     ProtocolError,
     RateLimited,
+    RenameNotPermitted,
     UnsupportedVersion,
     WrongCode,
 )
@@ -44,6 +46,7 @@ from .models import (
     LightState,
     Message,
     NumberState,
+    PermissionsChanged,
     SelectState,
     SensorState,
     SnapshotLoaded,
@@ -56,7 +59,7 @@ from .models import (
 from .pairing import PairingOffer, create_key, exchange_key, fetch_pairing, format_code, normalize_code, pair_with_code
 from .trust import authority, comparison_code, pinned_context
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "PROTOCOL_VERSION",
@@ -92,13 +95,16 @@ __all__ = [
     "NoPairingCode",
     "NotConnected",
     "NotEnabled",
+    "NotPermitted",
     "NotReady",
     "NumberState",
     "PairingError",
     "PairingNotSupported",
     "PairingOffer",
+    "PermissionsChanged",
     "ProtocolError",
     "RateLimited",
+    "RenameNotPermitted",
     "SelectState",
     "SensorState",
     "SnapshotLoaded",
