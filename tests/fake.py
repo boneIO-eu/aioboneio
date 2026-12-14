@@ -1,6 +1,9 @@
 """A stand-in for a boneIO Black controller's native API on 127.0.0.1, steered by its attributes."""
 
 import asyncio
+import base64
+import hashlib
+import hmac
 import json
 import secrets
 import ssl
@@ -74,6 +77,11 @@ class FakeController:
         self.logins = 0
         self.tokens: dict[str, str] = {}
         self.key_requests: list[dict[str, Any]] = []
+        # The code ``POST /api/native/pair`` accepts (10 bytes); ``None`` answers 409. ``pair_requests`` are the bodies;
+        # ``bad_proof`` answers with a proof made without the code.
+        self.pairing_code: bytes | None = None
+        self.pair_requests: list[dict[str, Any]] = []
+        self.bad_proof = False
         self.key_days = 365
         self.renewed: list[dict[str, Any]] = []
         self.lose_renewals = 0
@@ -92,6 +100,7 @@ class FakeController:
         app = web.Application()
         app.router.add_get("/api/native/ws", self._socket)
         app.router.add_get("/api/native/pairing", self._pairing)
+        app.router.add_post("/api/native/pair", self._pair)
         app.router.add_post("/api/login", self._login)
         app.router.add_post("/api/api-keys", self._api_keys)
         # Without shutdown_timeout=0, cleanup() waits 60 s for open connections.
@@ -209,6 +218,28 @@ class FakeController:
         second = self._pairing_requests == 2 and self.pairing_second is not None
         return web.json_response(self.pairing_second if second else self.pairing)
 
+    async def _pair(self, request: web.Request) -> web.Response:
+        """The controller's side of the pairing with a code, as the plan's binding specification has it."""
+        if refused := self._refused(request):
+            return refused
+        body = await request.json()
+        self.pair_requests.append(body)
+        if self.pairing_code is None:
+            return web.json_response({"code": "no_pairing_code"}, status=409)
+        ca = ssl.PEM_cert_to_DER_cert(self.pairing["ca"]) if self.pairing["ca"] else b""
+        binding = self.pairing["trust"].encode() + b"\x00" + ca
+        nonce = _unb64(body["client_nonce"])
+        k = hmac.new(self.pairing_code, b"boneio-pair-v1 key", hashlib.sha256).digest()
+        want = hmac.new(k, b"client" + binding + nonce, hashlib.sha256).digest()
+        if not hmac.compare_digest(want, _unb64(body["answer"])):
+            return web.json_response({"code": "wrong_code"}, status=401)
+        made = await self._api_keys_made(body["name"])
+        if self.bad_proof:
+            k = bytes(32)
+        message = b"controller" + binding + nonce + hashlib.sha256(made["secret"].encode()).digest()
+        proof = hmac.new(k, message, hashlib.sha256).digest()
+        return web.json_response({**made, "proof": base64.urlsafe_b64encode(proof).rstrip(b"=").decode()})
+
     async def _login(self, request: web.Request) -> web.Response:
         self.logins += 1
         if refused := self._refused(request):
@@ -229,22 +260,25 @@ class FakeController:
             return web.json_response({"detail": "Not authenticated"}, status=401)
         body = await request.json()
         self.key_requests.append(body)
+        return web.json_response(await self._api_keys_made(body["name"], owner, body["scope"]))
+
+    async def _api_keys_made(self, name: str, owner: str = "admin", scope: str = "integration") -> dict[str, Any]:
         now = datetime.now(UTC)
         expires = now + timedelta(days=self.key_days)
         secret = f"boneio_pat_{secrets.token_urlsafe(24)}"
         self.keys[secret] = expires
         key = {
             "id": secrets.token_hex(4),
-            "name": body["name"],
+            "name": name,
             "owner": owner,
-            "scope": body["scope"],
+            "scope": scope,
             "created_at": now.isoformat(),
             "expires_at": expires.isoformat(),
             "last_used": "",
             "last_ip": "",
             "last_agent": "",
         }
-        return web.json_response({"key": key, "secret": secret})
+        return {"key": key, "secret": secret}
 
     def _refused(self, request: web.Request) -> web.Response | None:
         if request.path not in self.route_refusals:
@@ -255,3 +289,7 @@ class FakeController:
 
 def _refusal(status: int, code: str, headers: dict[str, str]) -> web.Response:
     return web.json_response({"detail": code.replace("_", " "), "code": code}, status=status, headers=headers)
+
+
+def _unb64(text: str) -> bytes:
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))

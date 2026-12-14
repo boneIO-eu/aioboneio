@@ -56,6 +56,18 @@ class PairingError(BoneIOError):
     """The pairing answer cannot be trusted."""
 
 
+class WrongCode(BoneIOError):
+    """The controller refused the pairing code (HTTP 401)."""
+
+
+class NoPairingCode(BoneIOError):
+    """The controller has no pairing code issued, or it has expired (HTTP 409)."""
+
+
+class PairingNotSupported(BoneIOError):
+    """The controller does not pair with a code (HTTP 404); its application is older than that."""
+
+
 class NotEnabled(BoneIOError):
     """The native API is turned off on the controller."""
 

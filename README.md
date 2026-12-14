@@ -51,6 +51,28 @@ cannot make that comparison for them: show the code, and ask for the password on
 same. With `trust == "hostname"` the controller serves a certificate its owner installed, it is checked against the
 system's authorities, and there is no code.
 
+### Pairing with a code
+
+Instead of a password, the person can paste the one-time pairing code the controller's panel shows under
+Settings → Home Assistant (`HA-xxxxx-xxxxx-xxxxxx`, valid for 10 minutes). Case, spaces, dashes and the `HA-` prefix
+are ignored.
+
+```python
+from aioboneio import Key, NoPairingCode, WrongCode, fetch_pairing, pair_with_code
+
+
+async def pair_with(session: aiohttp.ClientSession, host: str, code: str) -> Key:
+    offer = await fetch_pairing(session, host)
+    # ValueError when `code` is not a pairing code (nothing was sent); WrongCode, NoPairingCode, RateLimited,
+    # PairingNotSupported (an older controller) or PairingError when the controller's proof does not check.
+    return await pair_with_code(session, offer, code, name="My application")
+```
+
+The code is never sent: both sides prove they know it over the authority the offer was checked against, so a key is
+returned only by the controller the person got the code from. The password path above (`create_key`) is still
+supported. A code is not the comparison code of `offer.code`; compare what was pasted with `offer.code` to tell them
+apart before pairing.
+
 Keep `offer.ca` (the authority's DER, `None` with `hostname` trust) and the key: `key.to_dict()` gives what
 `Key.from_dict()` reads back, the secret included (see Keeping the key). `key.secret` is given this once; the
 controller keeps no copy it could show again. To use a key someone pasted instead of a password,

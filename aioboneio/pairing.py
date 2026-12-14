@@ -7,7 +7,11 @@ before its certificate checked against the authority the person is shown.
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
+import hmac
 import json
+import secrets
 import ssl
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -23,16 +27,22 @@ from .errors import (
     CertificateError,
     Forbidden,
     InvalidAuth,
+    NoPairingCode,
     NotEnabled,
     NotReady,
     PairingError,
+    PairingNotSupported,
     ProtocolError,
     RateLimited,
+    WrongCode,
 )
 from .models import Hello, Key
 from .trust import authority, comparison_code, pinned_context
 
 PAIRING_PATH = "/api/native/pairing"
+PAIR_PATH = "/api/native/pair"
+#: Crockford's base32, lower case: no i, l, o, u.
+CODE_ALPHABET = "0123456789abcdefghjkmnpqrstvwxyz"
 TIMEOUT_SECONDS = 10.0
 #: The most of an answer that is read; a larger one is not read on.
 MAX_ANSWER_BYTES = 64 * 1024
@@ -121,6 +131,92 @@ async def create_key(
         headers={"Authorization": f"Bearer {token}"},
     )
     return Key.from_dict(made)
+
+
+def normalize_code(text: str) -> bytes:
+    """The 10 bytes of a pairing code as a person pastes it.
+
+    Case, spaces and dashes are ignored, as is the ``HA-`` prefix; ``i`` and ``l`` read as ``1``, ``o`` as ``0``.
+
+    Raises:
+        ValueError: It is not a pairing code.
+    """
+    chars = "".join(c for c in text.lower() if c not in " -")
+    if chars.startswith("ha") and len(chars) == 18:
+        chars = chars[2:]
+    chars = chars.translate(str.maketrans("ilo", "110"))
+    if len(chars) != 16 or any(c not in CODE_ALPHABET for c in chars):
+        raise ValueError("not a pairing code")
+    return int("".join(f"{CODE_ALPHABET.index(c):05b}" for c in chars), 2).to_bytes(10, "big")
+
+
+def format_code(r: bytes) -> str:
+    """The 10 bytes ``r`` written as a pairing code, ``HA-xxxxx-xxxxx-xxxxxx``."""
+    if len(r) != 10:
+        raise ValueError("a pairing code is 10 bytes")
+    n = int.from_bytes(r, "big")
+    chars = "".join(CODE_ALPHABET[(n >> shift) & 31] for shift in range(75, -1, -5))
+    return f"HA-{chars[:5]}-{chars[5:10]}-{chars[10:]}"
+
+
+async def pair_with_code(session: aiohttp.ClientSession, offer: PairingOffer, code: str, *, name: str) -> Key:
+    """Make an ``integration`` key named ``name`` with the pairing code the panel shows, at the offer's address only.
+
+    The code proves the client to the controller and the controller to the client: the key is returned only when
+    the controller's answer proves that it knows the code too, for the authority the offer was checked against.
+
+    Raises:
+        ValueError: ``code`` is not a pairing code, or the offer's address is no address; nothing was sent.
+        WrongCode: The controller refused the code.
+        NoPairingCode: No code is issued, or it expired.
+        PairingNotSupported: The controller's application does not pair with a code.
+        PairingError: The answer does not prove the controller knows the code; the key must not be used.
+        RateLimited: Too many attempts.
+        Forbidden: The controller refused the request.
+        CertificateError: The controller's certificate no longer checks.
+        ProtocolError: An answer of the wrong shape.
+        BoneIOError: Any other refusal; CannotConnect when it could not be asked.
+    """
+    r = normalize_code(code)
+    url = _url("https", offer.host, offer.port, PAIR_PATH)
+    nonce = secrets.token_bytes(32)
+    binding = offer.trust.encode() + b"\x00" + (offer.ca or b"")
+    k = _hmac(r, b"boneio-pair-v1 key")
+    body = {"client_nonce": _b64(nonce), "name": name, "answer": _b64(_hmac(k, b"client" + binding + nonce))}
+    status, answer, headers = await _request(session, "POST", url, offer.tls, json=body)
+    if status == 401:
+        raise WrongCode("the controller refused the pairing code")
+    if status == 409:
+        raise NoPairingCode("the controller has no pairing code issued")
+    if status == 429:
+        raise RateLimited(_retry_after(headers))
+    if status == 404:
+        raise PairingNotSupported("the controller does not pair with a code")
+    if status == 403:
+        raise Forbidden(_code(answer))
+    if status != 200:
+        # The body is left out: it may echo what was sent.
+        raise BoneIOError(f"{PAIR_PATH} answered HTTP {status}")
+    if (
+        not isinstance(answer, dict)
+        or not isinstance(answer.get("secret"), str)
+        or not isinstance(answer.get("proof"), str)
+    ):
+        raise ProtocolError("the pairing answer is not of the documented shape")
+    secret: str = answer["secret"]
+    expected = _hmac(k, b"controller" + binding + nonce + hashlib.sha256(secret.encode()).digest())
+    if not hmac.compare_digest(_b64(expected), answer["proof"]):
+        raise PairingError("the controller did not prove it knows the pairing code")
+    return Key.from_dict(answer)
+
+
+def _hmac(key: bytes, message: bytes) -> bytes:
+    return hmac.new(key, message, hashlib.sha256).digest()
+
+
+def _b64(data: bytes) -> str:
+    """Base64url without padding."""
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
 
 
 async def exchange_key(session: aiohttp.ClientSession, offer: PairingOffer, key: str) -> tuple[Hello, Key]:

@@ -9,13 +9,16 @@ from .errors import (
     CommandError,
     Forbidden,
     InvalidAuth,
+    NoPairingCode,
     NotConnected,
     NotEnabled,
     NotReady,
     PairingError,
+    PairingNotSupported,
     ProtocolError,
     RateLimited,
     UnsupportedVersion,
+    WrongCode,
 )
 from .models import (
     STATE_SHAPES,
@@ -50,10 +53,10 @@ from .models import (
     ValveState,
     WaterHeaterState,
 )
-from .pairing import PairingOffer, create_key, exchange_key, fetch_pairing
+from .pairing import PairingOffer, create_key, exchange_key, fetch_pairing, format_code, normalize_code, pair_with_code
 from .trust import authority, comparison_code, pinned_context
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "PROTOCOL_VERSION",
@@ -86,11 +89,13 @@ __all__ = [
     "Key",
     "LightState",
     "Message",
+    "NoPairingCode",
     "NotConnected",
     "NotEnabled",
     "NotReady",
     "NumberState",
     "PairingError",
+    "PairingNotSupported",
     "PairingOffer",
     "ProtocolError",
     "RateLimited",
@@ -103,10 +108,14 @@ __all__ = [
     "UpdateState",
     "ValveState",
     "WaterHeaterState",
+    "WrongCode",
     "authority",
     "comparison_code",
     "create_key",
     "exchange_key",
     "fetch_pairing",
+    "format_code",
+    "normalize_code",
+    "pair_with_code",
     "pinned_context",
 ]

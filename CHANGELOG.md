@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.0
+
+- Pairing with a code: `pair_with_code(session, offer, code, *, name)` makes
+  the key with the one-time code the controller's panel shows, instead of an
+  administrator's password. The code proves the client to the controller and
+  the controller to the client: a key is returned only when the controller's
+  proof checks, otherwise `PairingError`. `normalize_code` reads a code as a
+  person pastes it, `format_code` writes one.
+- New errors: `WrongCode`, `NoPairingCode` and `PairingNotSupported` (a
+  controller whose application is older than the code).
+- `create_key` and the password path are unchanged and still supported.
+
 ## 0.1.0
 
 First release. A client for the native API of the boneIO Black controller
