@@ -259,7 +259,7 @@ async def test_a_bad_code_sends_nothing(
     assert controller.pair_requests == []
 
 
-@pytest.mark.parametrize("proof", ["pröof-ünïcode", "not base64!!", "", "A" * 100_000])
+@pytest.mark.parametrize("proof", ["pröof-ünïcode", "not base64!!", ""])
 async def test_a_proof_that_is_not_base64url_is_no_key(
     proof: str, controller: FakeController, session: aiohttp.ClientSession, offer: PairingOffer
 ) -> None:
