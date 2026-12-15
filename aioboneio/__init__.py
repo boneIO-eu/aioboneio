@@ -59,7 +59,7 @@ from .models import (
 from .pairing import PairingOffer, create_key, exchange_key, fetch_pairing, format_code, normalize_code, pair_with_code
 from .trust import authority, comparison_code, pinned_context
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "PROTOCOL_VERSION",

@@ -583,6 +583,7 @@ async def test_permissions_come_from_hello(controller: FakeController, client: C
 
 
 async def test_permissions_default_to_an_old_controllers(controller: FakeController, client: Client) -> None:
+    controller.hello = {k: v for k, v in controller.hello.items() if k not in ("permissions", "accepts")}
     await client.start()
 
     assert client.hello is not None
@@ -646,3 +647,38 @@ async def test_not_permitted_is_a_command_error_for_every_request(controller: Fa
             await call()
         assert isinstance(caught.value, aioboneio.CommandError)
         assert caught.value.code == "not_permitted"
+
+
+async def _heard_type(controller: FakeController, kind: str) -> dict[str, Any]:
+    while True:
+        found = [m for m in controller.received if m.get("type") == kind]
+        if found:
+            return found[-1]
+        controller.heard.clear()
+        await asyncio.wait_for(controller.heard.wait(), 5)
+
+
+async def test_areas_are_sent_to_a_controller_that_accepts_them(controller: FakeController, client: Client) -> None:
+    await client.start()
+    assert client.hello is not None and client.hello.accepts == ("client_areas",)
+
+    assert await client.send_areas(["Salon", "Pokój dziecka"]) is True
+
+    assert await _heard_type(controller, "client_areas") == {
+        "type": "client_areas", "areas": ["Salon", "Pokój dziecka"],
+    }
+
+
+async def test_areas_are_not_sent_to_a_controller_from_before_them(controller: FakeController, client: Client) -> None:
+    controller.hello = {k: v for k, v in controller.hello.items() if k != "accepts"}
+    await client.start()
+    before = len(controller.received)
+
+    assert client.hello is not None and client.hello.accepts == ()
+    assert await client.send_areas(["Salon"]) is False
+    assert len(controller.received) == before
+
+
+async def test_areas_need_a_connection(client: Client) -> None:
+    with pytest.raises(aioboneio.NotConnected):
+        await client.send_areas(["Salon"])

@@ -171,6 +171,10 @@ class Connection:
         """Give the area named ``area_name`` the name ``new_name``; it keeps its id and its devices."""
         await self.request({"type": "rename_area", "area_name": area_name, "new_name": new_name})
 
+    async def send_areas(self, names: Sequence[str]) -> None:
+        """Tell the controller the client's own areas, the whole list; there is no answer. Sent as is."""
+        await self._send({"type": "client_areas", "areas": list(names)})
+
     async def rotate_key(self) -> Key:
         """Renew the key this connection was opened with; the old one works until the new one is first used."""
         return Key.from_dict(await self.request({"type": "rotate_key"}))

@@ -177,7 +177,14 @@ Authorization: Bearer eyJhbGciOi...
     "expires_at": "2027-12-11T10:00:00+00:00",
     "last_used": "",
     "last_ip": "",
-    "last_agent": ""
+    "last_agent": "",
+    "permissions": {
+      "control": true,
+      "system": true,
+      "areas": true,
+      "area_names": true,
+      "names": false
+    }
   },
   "secret": "boneio_pat_..."
 }
@@ -196,6 +203,124 @@ checks it by opening the socket.
 **5. Keep the authority and the key,** and connect to
 `wss://<controller>:8443/api/native/ws` with the same TLS context and the key
 in the `Authorization` header.
+
+### Pairing with a code
+
+The way that asks no password of the client. An administrator, in the panel
+(Settings → Home Assistant → Pair Home Assistant), asks the controller for a
+pairing code and pastes it into the client. The code replaces steps 3 and 4:
+the person compares nothing and types no password, and the client still
+learns whether it talks to the controller.
+
+```text
+POST https://192.168.1.50:8443/api/native/pairing-code
+Authorization: Bearer eyJhbGciOi...
+```
+
+```json pairing-code
+{
+  "code": "HA-04106-1050r-3gg28a",
+  "expires_at": "2026-12-14T10:10:00+00:00"
+}
+```
+
+Only an administrator's token asks (and, like making a key, one issued in the
+last 10 minutes). The code is 80 random bits written in Crockford's base32
+(`0123456789abcdefghjkmnpqrstvwxyz`, the 10 bytes as one big-endian number, 5
+bits a character, the 16 characters grouped `HA-` 5-5-6). It looks nothing
+like the comparison code. It is valid for 10 minutes and works once, one is
+held at a time (a new one voids the old), and it lives in the controller's
+memory only: a restart loses it. A client takes it with case, spaces, dashes
+and the `HA-` prefix ignored, `i` and `l` read as `1`, `o` as `0`; anything
+else, or another length than 16 characters, is not a code and nothing is sent.
+
+With `R` the code's 10 bytes, `K = HMAC-SHA256(R, "boneio-pair-v1 key")` and
+`B = trust ‖ 0x00 ‖ CA_DER` (`CA_DER` is the DER of the authority from step 1,
+empty for `hostname`), the client, over a connection checked against that
+authority (for `hostname`, against the system's), sends one request:
+
+```text
+POST https://192.168.1.50:8443/api/native/pair
+```
+
+```json pair
+{
+  "client_nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+  "name": "Home Assistant",
+  "answer": "ecYtedkb-yvjAnHvp2NfdkTKhU1texXgHNbjYE9hcmQ"
+}
+```
+
+`client_nonce` is 32 random bytes and `answer = HMAC-SHA256(K, "client" ‖ B ‖
+client_nonce)`; bytes are base64url without padding. `name` is up to 64
+characters, no control characters. The request needs no login and goes over
+HTTPS only. The controller computes `answer` for its own authority and
+compares it in constant time. If it matches, the code is used up, an
+`integration` key of 365 days named `name` is made for the administrator who
+issued the code, and the answer is that of `POST /api/api-keys` plus a
+`proof`:
+
+```json pair-result
+{
+  "key": {
+    "id": "5e0c19a7",
+    "name": "Home Assistant",
+    "owner": "admin",
+    "scope": "integration",
+    "created_at": "2026-12-14T10:00:00+00:00",
+    "expires_at": "2027-12-14T10:00:00+00:00",
+    "last_used": "",
+    "last_ip": "",
+    "last_agent": "",
+    "permissions": {
+      "control": true,
+      "system": true,
+      "areas": true,
+      "area_names": true,
+      "names": false
+    }
+  },
+  "secret": "bk_example_secret",
+  "proof": "7sj6zida4zwsZnIl3mWk5viKEEtk69ml6u39-rxjlvg"
+}
+```
+
+`proof = HMAC-SHA256(K, "controller" ‖ B ‖ client_nonce ‖
+SHA256(secret))`. The client keeps the key only if the `proof` is what it
+computes itself (constant-time comparison); otherwise whoever answered did not
+know the code, and the key is dropped. For this example the code is
+`HA-04106-1050r-3gg28a` and `CA_DER` is `3003020101` (the nonce is the bytes
+0 to 31); with `hostname` trust and an empty `CA_DER`, `answer` is
+`L8T0C-7XCWTqPeSNE8EFD0FRZz0sZ3hEp_evbhmcbGc` and `proof`
+`r1Q9pH6VNumRLFeGD0pNdXah95GF-e3zpTlMeKUvf9s`.
+
+| Status | `code` | When |
+|---|---|---|
+| 401 | `wrong_code` | `answer` does not match for this controller's authority; nothing was made and the code stays valid |
+| 403 | `https_required` | not over HTTPS |
+| 404 | | the native API is off |
+| 409 | `no_pairing_code` | no code is held, or it expired |
+| 422 | `invalid_request` | a body of the wrong shape, or a `name` too long or with control characters (never echoed) |
+| 429 | `rate_limited` | too many wrong answers from this address; `Retry-After` says when |
+
+**The attack this prevents.** In step 1 the connection is not yet checked, so
+someone on the way can answer with an authority of their own and stay in the
+middle. The client then sends an `answer` computed for *their* authority;
+passed on to the real controller it does not match, as the controller
+computes it for its own. They cannot make a `proof` without the code, so they
+cannot pose as the controller to the client either. All the person in the
+middle gets is the `answer`, which is why the code has **80 bits**: it can be
+guessed offline from one `answer`, and in 10 minutes 80 bits are out of reach
+(a short PIN would need a password-authenticated key exchange, and this is
+not one). Someone not on the way gets nothing to guess: the code is never in
+an answer. There is no counter that burns a code after some wrong answers,
+as anybody on the network could then keep pairing from ever succeeding;
+wrong answers only slow the address down (10 in 5 minutes).
+
+**`hostname` trust.** The certificate is then one the owner installed and a
+public authority vouches for, and no authority can be put in its place
+without breaking the public PKI. The code there authenticates mainly the
+client: it is the administrator's consent to this client.
 
 ### Trust
 
@@ -295,6 +420,12 @@ oldest it still serves. The client says which version it speaks in
 `subscribe.version`. A version outside `[min_version, version]`, or none,
 closes the socket with 4010.
 
+`hello.accepts` lists the client messages this server takes beyond those
+every server of version 1 takes: today only `client_areas`. A server that
+sends no `accepts` takes none of them, and closes the socket with 1003 on one,
+as on any type it does not know; so a client sends such a message only when
+its name is in `accepts`.
+
 Adding a field or a message does not change the version. Removing one, or
 changing what one means, raises it. The server serves the current version and
 the one before it.
@@ -306,6 +437,11 @@ the one before it.
 The first message on every connection, sent unasked. `serial` is the
 controller's effective serial, the one every id below is made from (see
 Identity). `ready` is false while the controller is still starting.
+`permissions` is what the administrator lets the key this connection was opened
+with do: see Permissions. `accepts` names the client messages this server
+takes that not every server does: see Versioning. A controller from before permissions sends no
+`permissions`; a client then takes it
+as `control`, `alarm`, `system`, `areas` and `area_names` allowed and `names` not.
 
 ```json
 {
@@ -317,7 +453,16 @@ Identity). `ready` is false while the controller is still starting.
   "model": "boneIO Black",
   "device_type": "32x10A",
   "app_version": "1.7.0",
-  "ready": true
+  "ready": true,
+  "permissions": {
+    "control": true,
+    "alarm": true,
+    "system": true,
+    "areas": true,
+    "area_names": true,
+    "names": false
+  },
+  "accepts": ["client_areas"]
 }
 ```
 
@@ -586,6 +731,27 @@ seen in the next `snapshot`.
 }
 ```
 
+### `permissions`
+
+What the key may do changed: the administrator saved its permissions. Always the
+whole set, as in `hello`, and sent to the connections opened with that key,
+subscribed or not, and to no other. A client that sees a field turn off stops sending what it
+needs; one it sends anyway is answered `not_permitted`.
+
+```json
+{
+  "type": "permissions",
+  "permissions": {
+    "control": true,
+    "alarm": true,
+    "system": true,
+    "areas": true,
+    "area_names": true,
+    "names": true
+  }
+}
+```
+
 ### `ready`
 
 The controller finished starting. Sent once, to every connected client, when
@@ -599,7 +765,7 @@ The controller finished starting. Sent once, to every connected client, when
 
 ### `result`
 
-The answer to a `command`, `rotate_key`, `set_area` or `rename_area`, with its `id`. For a command,
+The answer to a `command`, `rotate_key`, `set_area`, `rename_area` or `rename`, with its `id`. For a command,
 `ok: true` means the command was accepted and passed on to the controller, not
 that it had an effect: the effect arrives as a `state`. A command the
 controller then turns down still answers `ok: true` and changes nothing, such
@@ -756,6 +922,89 @@ A new name that another area has already is `area_name_taken`; only the case
 of the name may change. Renaming an area to the name it has saves nothing and
 answers `ok: true`. The new name is saved as `set_area` saves, in `areas`.
 
+### `rename`
+
+Gives a device of this controller another name. `device` is a device id from
+the `snapshot`, of the kind `set_area` takes; `name` is the new name, 1 to 100
+characters once its leading and trailing spaces are taken off, with no control
+characters or line breaks. `id` is the client's own, as in `command`.
+
+```json
+{
+  "type": "rename",
+  "id": 11,
+  "device": "blk_test01_output_out1",
+  "name": "Reading lamp"
+}
+```
+
+Only a client that saw `hello.permissions.names` true may send it: a controller
+from before this message closes the connection with 1003 on a type it does not
+know. The administrator turns `names` on in the panel; off, the answer is
+`not_permitted`. A device of a CAN slave, a Modbus device or anything else
+`set_area` cannot move is `name_not_supported`: its name belongs to whoever owns
+it.
+
+The name is saved in the configuration entry of the device, the section is
+reloaded and the panel shows it at once; the device and its entities then come
+again as `entity_updated` and `device_updated`, and the name goes to MQTT
+discovery as well. The entry's `id` does not change: an output given no `id`
+in the configuration gets its id from its name, so the controller writes that
+id into the entry before it changes the name, and every id in this document,
+the entities' and devices', stays. Asking for the name the device has saves
+nothing and answers `ok: true`. Saving works as for `set_area`, with its backup
+and its `!include` handling.
+
+### `client_areas`
+
+The client's own areas, by name: for Home Assistant, every area of its area
+registry. The controller does not take them on its own; it offers the ones it
+does not have yet in its panel, where an administrator may add them to the
+configuration. Sent only to a server whose `hello.accepts` names it.
+
+```json
+{
+  "type": "client_areas",
+  "areas": ["Salon", "Kuchnia", "Pokój dziecka"]
+}
+```
+
+Always the whole list, in the client's order; it replaces the one sent before
+on this connection, and it is forgotten when the connection closes. A client
+sends it after connecting, before or after `subscribe`, and again whenever its
+areas change. There is no `id` and no `result`: nothing is written. Names are
+taken as `set_area` takes them: one that cannot name an area is left out, and
+of names that compare equal only the first is kept, up to 1000 names. An
+`areas` that is not a list of strings closes the socket with 1003.
+
+The panel offers these areas only while the key the connection was opened
+with has `areas` on, by its permissions at that moment.
+
+## Permissions
+
+Permissions are per key. The administrator sets them for each key in the panel
+(Settings → Access → API keys → Permissions, or the Home Assistant page for the
+clients paired with a code), with the password; the key's own are announced in
+`hello.permissions` and in `permissions`. A key made without a choice has the
+defaults shown below, and so does one made before permissions existed. A key
+renewed with `rotate_key` keeps them. No key can change its own or another's:
+there is no message for it.
+
+| Field | Default | Allows |
+|---|---|---|
+| `control` | on | `command` on every platform but `alarm_control_panel`, `update` and `button`: switches, lights, covers, numbers, selections (Modbus's too) |
+| `alarm` | on | `command` on an `alarm_control_panel`: arming, disarming, triggering |
+| `system` | on | `command` on an `update` or a `button` entity, so an irrigation or Modbus button too |
+| `areas` | on | `set_area`; and the panel offering the areas of `client_areas` for import |
+| `area_names` | on | `rename_area` |
+| `names` | off | `rename` |
+
+A request the key's permissions do not allow is answered `not_permitted` and
+changes nothing: nothing is delivered, written or backed up. Permissions only
+narrow what the key's scope allows. MQTT does not pass through them: Home
+Assistant over MQTT discovery acts as before, and the broker's accounts govern
+it.
+
 ## Objects
 
 ### Area
@@ -875,12 +1124,14 @@ user to remove.
 |---|---|
 | `unknown_entity` | no entity with that id |
 | `unsupported_command` | the entity does not obey that command |
-| `invalid_args` | `args` missing, of the wrong type, or out of range; an area name missing or not one a name can be (`set_area`, `rename_area`) |
-| `unknown_device` | no device with that id (`set_area`) |
+| `invalid_args` | `args` missing, of the wrong type, or out of range; an area name missing or not one a name can be (`set_area`, `rename_area`); a device name missing or not one a name can be (`rename`) |
+| `not_permitted` | the key's permissions do not allow it, see Permissions (`command`, `set_area`, `rename_area`, `rename`) |
+| `unknown_device` | no device with that id (`set_area`, `rename`) |
 | `area_not_supported` | that device cannot be put in an area this way (`set_area`) |
+| `name_not_supported` | the name of that device cannot be changed this way (`rename`) |
 | `unknown_area` | no area of that name (`rename_area`) |
 | `area_name_taken` | another area has that name already (`rename_area`) |
-| `rate_limited` | the key made too many requests; try again later (`rotate_key`, `set_area`, `rename_area`) |
+| `rate_limited` | the key made too many requests; try again later (`rotate_key`, `set_area`, `rename_area`, `rename`) |
 | `internal` | the controller failed to pass it on, or to save or make the change; its log says why |
 
 Close codes:
@@ -888,7 +1139,7 @@ Close codes:
 | Code | |
 |---|---|
 | 1001 | the controller is restarting or stopping |
-| 1003 | a binary frame, or a message that is not JSON, not an object, or of an unknown `type`; a `command`, `rotate_key`, `set_area` or `rename_area` whose `id` is missing or neither an integer nor a string, a `command` whose `entity` or `command` is not a string, or a `set_area` whose `device` is not a string; a `subscribe` whose `entities` is not a list of strings |
+| 1003 | a binary frame, or a message that is not JSON, not an object, or of an unknown `type`; a `command`, `rotate_key`, `set_area`, `rename_area` or `rename` whose `id` is missing or neither an integer nor a string, a `command` whose `entity` or `command` is not a string, or a `set_area` or `rename` whose `device` is not a string; a `subscribe` whose `entities` is not a list of strings; a `client_areas` whose `areas` is not a list of strings |
 | 1009 | a message larger than 64 KiB |
 | 1011 | the controller failed on its side; its log says why |
 | 4001 | the key was revoked or expired, or its owner is no longer an administrator: the client needs a new key |

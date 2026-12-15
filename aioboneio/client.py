@@ -287,6 +287,21 @@ class Client:
         """Give the area named ``area_name`` the name ``new_name``."""
         await self._open().rename_area(area_name, new_name)
 
+    async def send_areas(self, names: Sequence[str]) -> bool:
+        """Tell the controller this client's areas by name, the whole list, which it offers for import in its panel.
+
+        Returns False, having sent nothing, to a controller whose ``hello`` does not accept ``client_areas``: it
+        would close the connection on it.
+
+        Raises:
+            NotConnected: there is no connection.
+        """
+        connection = self._open()
+        if "client_areas" not in connection.hello.accepts:
+            return False
+        await connection.send_areas(names)
+        return True
+
     async def rotate_key(self) -> Key:
         """Renew the key the connection was opened with and return the new one."""
         return await self._open().rotate_key()

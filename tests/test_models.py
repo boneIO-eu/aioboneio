@@ -55,7 +55,15 @@ def test_hello_reads_the_documents_example(examples: dict[str, dict[str, Any]]) 
         device_type="32x10A",
         app_version="1.7.0",
         ready=True,
+        permissions={"control": True, "system": True, "areas": True, "area_names": True, "names": False},
+        accepts=("client_areas",),
     )
+
+
+def test_hello_without_accepts_or_with_fields_unknown_reads(examples: dict[str, dict[str, Any]]) -> None:
+    hello = {k: v for k, v in examples["hello"].items() if k != "accepts"} | {"later": {"x": 1}}
+
+    assert Hello.from_dict(hello).accepts == ()
 
 
 def test_the_snapshot_example_reads_whole(examples: dict[str, dict[str, Any]]) -> None:

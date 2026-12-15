@@ -131,6 +131,9 @@ class Hello:
     ready: bool
     # ``None`` when the controller sent none: an old controller, which closes the socket on a ``rename``.
     permissions: Mapping[str, bool] | None = None
+    # The client messages the controller takes beyond those of every version-1 controller; one it does not name
+    # closes the socket.
+    accepts: tuple[str, ...] = ()
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Self:
@@ -145,6 +148,7 @@ class Hello:
             device_type=_str(data, "device_type"),
             app_version=_str(data, "app_version"),
             ready=_bool(data, "ready"),
+            accepts=_strs(data, "accepts"),
         )
 
 

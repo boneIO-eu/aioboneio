@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.0
+
+- `Hello.accepts`: the client messages the controller takes beyond those of
+  every version-1 controller; empty for a controller that sends none.
+- `Client.send_areas(names)` tells the controller the client's areas by name,
+  for its panel to offer for import. It returns False without sending anything
+  to a controller whose `hello.accepts` lacks `client_areas`, because an old
+  controller closes the connection on a message it does not know.
+
 ## 0.3.0
 
 - Permissions: the controller's `hello` may carry `permissions` (`control`,
