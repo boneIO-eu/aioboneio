@@ -665,7 +665,8 @@ async def test_areas_are_sent_to_a_controller_that_accepts_them(controller: Fake
     assert await client.send_areas(["Salon", "Pokój dziecka"]) is True
 
     assert await _heard_type(controller, "client_areas") == {
-        "type": "client_areas", "areas": ["Salon", "Pokój dziecka"],
+        "type": "client_areas",
+        "areas": ["Salon", "Pokój dziecka"],
     }
 
 
