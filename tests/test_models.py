@@ -55,7 +55,7 @@ def test_hello_reads_the_documents_example(examples: dict[str, dict[str, Any]]) 
         device_type="32x10A",
         app_version="1.7.0",
         ready=True,
-        permissions={"control": True, "system": True, "areas": True, "area_names": True, "names": False},
+        permissions={"control": True, "alarm": True, "system": True, "areas": True, "area_names": True, "names": False},
         accepts=("client_areas",),
     )
 

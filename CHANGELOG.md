@@ -8,6 +8,8 @@
   for its panel to offer for import. It returns False without sending anything
   to a controller whose `hello.accepts` lacks `client_areas`, because an old
   controller closes the connection on a message it does not know.
+- Permissions: `alarm` (arming, disarming and triggering an alarm panel) is
+  read too, allowed for a controller that sends no permissions.
 
 ## 0.3.0
 

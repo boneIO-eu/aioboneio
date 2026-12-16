@@ -99,15 +99,15 @@ def _list(data: Mapping[str, Any], key: str) -> list[Any]:
     return value
 
 
-PERMISSION_NAMES = ("control", "system", "areas", "area_names", "names")
+PERMISSION_NAMES = ("control", "alarm", "system", "areas", "area_names", "names")
 # What a controller that sends no permissions allows; it does not know ``rename``.
 DEFAULT_PERMISSIONS: Mapping[str, bool] = MappingProxyType(
-    {"control": True, "system": True, "areas": True, "area_names": True, "names": False}
+    {"control": True, "alarm": True, "system": True, "areas": True, "area_names": True, "names": False}
 )
 
 
 def parse_permissions(value: Any) -> dict[str, bool]:
-    """The five permissions of a ``hello`` or ``permissions`` message; a name left out reads as ``False``.
+    """The six permissions of a ``hello`` or ``permissions`` message; a name left out reads as ``False``.
 
     Raises:
         ProtocolError: ``value`` is not an object, or a permission is not a boolean.

@@ -569,8 +569,8 @@ async def test_an_event_carries_its_sequence_number(
     assert [(await heard.next()).seq for _ in range(4)] == [17, None, None, None]  # type: ignore[attr-defined]
 
 
-ALL = {"control": True, "system": True, "areas": True, "area_names": True, "names": True}
-OLD = {"control": True, "system": True, "areas": True, "area_names": True, "names": False}
+ALL = {"control": True, "alarm": True, "system": True, "areas": True, "area_names": True, "names": True}
+OLD = {"control": True, "alarm": True, "system": True, "areas": True, "area_names": True, "names": False}
 
 
 async def test_permissions_come_from_hello(controller: FakeController, client: Client) -> None:
